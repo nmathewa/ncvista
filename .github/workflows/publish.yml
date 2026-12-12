@@ -1,0 +1,65 @@
+name: publish
+
+# Releases only: a GitHub release tagged vX.Y.Z builds this add-on and uploads
+# it to PyPI as gmpas-grid. The tag must match the version in pyproject.toml.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: build sdist + wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+
+      # PyPI filenames are immutable: a wrong version cannot be corrected,
+      # only yanked, so the tag and pyproject.toml must agree before upload
+      - name: Check the tag matches the package version
+        if: github.event_name == 'release'
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version=$(python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version'])")
+          echo "tag=$tag  pyproject=$version"
+          if [ "$tag" != "$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in pyproject.toml"
+            exit 1
+          fi
+
+      - name: Check the metadata renders on PyPI
+        run: |
+          python -m pip install --upgrade twine
+          twine check dist/*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    name: upload to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    # Trusted publishing: PyPI checks this workflow's identity, so there is no
+    # token in the repository. PyPI's publisher for gmpas-grid must name this
+    # repository, this workflow (publish.yml) and this environment (pypi).
+    environment:
+      name: pypi
+      url: https://pypi.org/project/gmpas-grid/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

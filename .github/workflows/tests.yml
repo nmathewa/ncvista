@@ -1,0 +1,51 @@
+name: tests
+
+# The add-on against the gmpas it promises to work with: the release on PyPI
+# that its range allows, and core's main, so a change there that breaks this
+# add-on shows up before core releases it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"          # weekly: core's main moves without this repo
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: pytest · python ${{ matrix.python }} · gmpas ${{ matrix.core }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+        core: [pypi, main]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install gmpas and this add-on
+        run: |
+          python -m pip install --upgrade pip
+          if [ "${{ matrix.core }}" = main ]; then
+            pip install "git+https://github.com/nmathewa/gmpas-lib@main"
+          fi
+          pip install -e ".[test]"
+          python -c "import gmpas, gmpas_grid; print('gmpas', gmpas.__version__)"
+
+      - name: Run the tests
+        env:
+          MPLBACKEND: Agg
+        run: pytest -q --durations=10
+
+      - name: Lint
+        if: matrix.python == '3.13' && matrix.core == 'pypi'
+        run: |
+          pip install ruff==0.16.10
+          ruff check src tests
