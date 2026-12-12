@@ -1,7 +1,7 @@
 name: publish
 
 # Releases only: a GitHub release tagged vX.Y.Z builds this add-on and uploads
-# it to PyPI as gmpas-grid. The tag must match the version in pyproject.toml.
+# it to PyPI as ncvista. The tag must match the version in pyproject.toml.
 on:
   release:
     types: [published]
@@ -50,11 +50,11 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     # Trusted publishing: PyPI checks this workflow's identity, so there is no
-    # token in the repository. PyPI's publisher for gmpas-grid must name this
+    # token in the repository. PyPI's publisher for ncvista must name this
     # repository, this workflow (publish.yml) and this environment (pypi).
     environment:
       name: pypi
-      url: https://pypi.org/project/gmpas-grid/
+      url: https://pypi.org/project/ncvista/
     permissions:
       id-token: write
     steps:

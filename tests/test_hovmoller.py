@@ -12,8 +12,8 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-import gmpas_grid.viewer as G
-from gmpas_grid.viewer import GenericViewer, _hov_columns
+import ncvista.viewer as G
+from ncvista.viewer import GenericViewer, _hov_columns
 
 LAT = np.arange(30, -30.5, -2.0)            # descending, as ERA5 ships it
 LON = np.arange(0, 360, 5.0)
@@ -370,7 +370,9 @@ def test_bad_parameters_and_exports_over_http(served):
     assert "not auto" in json.loads(err.value.read())["error"]
 
     nc = request.urlopen(f"{base}/api/export/netcdf?{QUERY}").read()
-    assert nc[:4] == b"\x89HDF"
+    # netCDF-4 (HDF5) from xarray's in-memory writer; the last xarray for
+    # Python 3.10 (2025.6) writes netCDF-3 there instead, also a netCDF file
+    assert nc[:4] in (b"\x89HDF", b"CDF\x01", b"CDF\x02")
     with pytest.raises(urllib.error.HTTPError) as err:
         request.urlopen(f"{base}/api/export/gif?{QUERY}")
     assert "GIF steps through time" in json.loads(err.value.read())["error"]
@@ -381,6 +383,6 @@ def test_the_mpas_viewer_has_its_own_hovmoller():
     tests/test_native.py), not by borrowing this regular-grid one."""
     from gmpas.viewer import Viewer
 
-    from gmpas_grid.viewer import GenericViewer
+    from ncvista.viewer import GenericViewer
 
     assert Viewer.hovmoller_progress is not GenericViewer.hovmoller_progress

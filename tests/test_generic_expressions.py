@@ -27,7 +27,7 @@ EXTENT = (100.0, 130.0, -20.0, 10.0)
 def gv(tmp_path_factory):
     import matplotlib
     matplotlib.use("Agg")
-    from gmpas_grid.viewer import GenericViewer
+    from ncvista.viewer import GenericViewer
 
     lat = np.arange(20.0, -30.1, -2.5)                  # north first, as ERA5 is
     lon = np.arange(90.0, 140.1, 2.5)
@@ -163,7 +163,7 @@ def test_a_stop_request_stops_and_starts_nothing(served, gv):
 def monthly(tmp_path_factory):
     """Three years of monthly fields in two files, north first, with gaps that
     move from step to step and one cell that never has a value."""
-    from gmpas_grid.viewer import GenericViewer
+    from ncvista.viewer import GenericViewer
 
     lat = np.arange(30.0, -30.1, -5.0)
     lon = np.arange(0.0, 360.0, 10.0)
@@ -251,7 +251,7 @@ def test_a_big_reduction_is_asked_about_then_read_as_a_job(monthly, monkeypatch)
     told what it would read, and a yes starts a job it polls for progress."""
     import time as clock
 
-    import gmpas_grid.viewer as generic
+    import ncvista.viewer as generic
 
     viewer, whole = monthly
     viewer._reduced_fields.clear()

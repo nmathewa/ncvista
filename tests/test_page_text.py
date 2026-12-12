@@ -22,7 +22,7 @@ def page(tmp_path_factory):
     from gmpas.viewer import PAGE, _handler, bind
     from playwright.sync_api import sync_playwright
 
-    from gmpas_grid.viewer import GenericViewer
+    from ncvista.viewer import GenericViewer
 
     lat = np.arange(-40.0, 40.1, 5.0)
     lon = np.arange(0.0, 360.0, 5.0)

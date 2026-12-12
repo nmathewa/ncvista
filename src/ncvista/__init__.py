@@ -1,7 +1,7 @@
-"""gmpas grid: the lat/lon viewer, for netCDF files and Zarr stores on a
+"""ncvista: the lat/lon viewer, for netCDF files and Zarr stores on a
 regular latitude/longitude grid -- ERA5, CMIP, satellite products, OISST.
 
-An add-on: `pip install gmpas-grid`. The core gmpas package is the
+An add-on: `pip install ncvista`. The core gmpas package is the
 MPAS viewer; it opens a lat/lon file through gmpas._addons, and says how to
 install this when it is missing.
 """

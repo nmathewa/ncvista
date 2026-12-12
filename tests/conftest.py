@@ -1,4 +1,4 @@
-"""Test helpers and fixtures for gmpas-grid: a copy of core gmpas's
+"""Test helpers and fixtures for ncvista: a copy of core gmpas's
 tests/conftest.py (github.com/nmathewa/gmpas-lib). Refresh it from there
 when core's helpers change; the add-on's tests use write_mesh and the
 autouse fixtures (an isolated mesh cache, no chat model)."""

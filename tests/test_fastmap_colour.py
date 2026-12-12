@@ -16,7 +16,7 @@ import xarray as xr
 from gmpas.palettes import encode
 from gmpas.viewer import PAGE, _handler, _png, bind
 
-from gmpas_grid.viewer import GenericViewer
+from ncvista.viewer import GenericViewer
 
 
 @pytest.fixture
