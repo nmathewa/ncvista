@@ -397,7 +397,7 @@ def simple_mesh_file(tmp_path):
 
 @pytest.fixture
 def simple_mesh(simple_mesh_file):
-    from gmpas import MpasMesh
+    from ncvista._base.mesh import MpasMesh
 
     return MpasMesh.load(simple_mesh_file)
 

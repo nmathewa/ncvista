@@ -2,15 +2,13 @@
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
-# The grid add-on for gmpas, in its own repository and on PyPI. It
-# needs a gmpas core with the add-on API it was built for (CORE_API in its
-# package, checked by gmpas._addons), not one exact release: an installed
-# core that satisfies the range is kept, and a newer core from PyPI does not
-# break it.
+# ncvista stands alone (`vista FILE`). Installed beside gmpas it is also
+# gmpas's lat/lon add-on: gmpas checks CORE_API in its package against the
+# add-on API it offers (gmpas._addons), not one exact release.
 [project]
 name = "ncvista"
-version = "0.11.0"
-description = "The lat/lon viewer add-on for gmpas: netCDF grids and Zarr stores"
+version = "0.12.0"
+description = "A browser viewer for netCDF files and Zarr stores on lat/lon grids"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -28,15 +26,29 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
     "Topic :: Scientific/Engineering :: Atmospheric Science",
 ]
+# What ncvista needs on its own: no gmpas. Installed beside gmpas, it is also
+# gmpas's lat/lon add-on (CORE_API).
 dependencies = [
-    "gmpas>=0.11.1",
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "xarray>=2023.1",
+    "netCDF4>=1.6",
     "cftime>=1.6",
+    "matplotlib>=3.7",
+    "cartopy>=0.22",
+    "pillow>=9.0",
+    "cmocean>=4.0",        # cmo.* palettes (MIT)
     "zarr>=3; python_version >= '3.11'",
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=7.0"]
+#   calc   MetPy, for mpcalc.* calculations in the script box
+calc = ["metpy>=1.6"]
+test = ["pytest>=7.0", "metpy>=1.6"]
 dev = ["ncvista[test]", "ruff>=0.4"]
+
+[project.scripts]
+vista = "ncvista.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/nmathewa/ncvista"
@@ -62,3 +74,8 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "NPY"]
+
+[tool.ruff.lint.per-file-ignores]
+# the browser page (HTML, CSS and JavaScript) as one string, as in gmpas: its
+# lines are not Python and are not wrapped to Python's width
+"src/ncvista/_base/viewer.py" = ["E501"]

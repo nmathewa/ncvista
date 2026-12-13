@@ -1,8 +1,8 @@
 name: tests
 
-# The add-on against the gmpas it promises to work with: the release on PyPI
-# that its range allows, and core's main, so a change there that breaks this
-# add-on shows up before core releases it.
+# ncvista on its own (no gmpas installed), and as gmpas's lat/lon add-on
+# beside gmpas from PyPI and beside core's main -- so a change there that
+# breaks the add-on shows up before core releases it.
 on:
   push:
     branches: [main]
@@ -23,7 +23,7 @@ jobs:
       fail-fast: false
       matrix:
         python: ["3.10", "3.13"]
-        core: [pypi, main]
+        core: [none, pypi, main]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -33,11 +33,12 @@ jobs:
       - name: Install gmpas and this add-on
         run: |
           python -m pip install --upgrade pip
-          if [ "${{ matrix.core }}" = main ]; then
-            pip install "git+https://github.com/nmathewa/gmpas-lib@main"
-          fi
           pip install -e ".[test]"
-          python -c "import gmpas, ncvista; print('gmpas', gmpas.__version__)"
+          case "${{ matrix.core }}" in
+            pypi) pip install gmpas ;;
+            main) pip install "git+https://github.com/nmathewa/gmpas-lib@main" ;;
+          esac
+          python -c "import importlib.util as u, ncvista; print('ncvista', ncvista.__version__, '| gmpas:', bool(u.find_spec('gmpas')))"
 
       - name: Run the tests
         env:
@@ -45,7 +46,7 @@ jobs:
         run: pytest -q --durations=10
 
       - name: Lint
-        if: matrix.python == '3.13' && matrix.core == 'pypi'
+        if: matrix.python == '3.13' && matrix.core == 'none'
         run: |
           pip install ruff==0.16.10
           ruff check src tests

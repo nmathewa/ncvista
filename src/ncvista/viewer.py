@@ -30,15 +30,16 @@ from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
-from gmpas import colour as _colour
-from gmpas import data as _data
-from gmpas import derive as _derive
-from gmpas import jobs as _jobs
-from gmpas import layers as _layers
-from gmpas import netcdf, palettes, timing
-from gmpas import projection as _projection
-from gmpas import variables as _variables
-from gmpas.axes import (  # noqa: F401  (recognised here, kept in core)
+
+from ._base import colour as _colour
+from ._base import data as _data
+from ._base import derive as _derive
+from ._base import jobs as _jobs
+from ._base import layers as _layers
+from ._base import netcdf, palettes, timing
+from ._base import projection as _projection
+from ._base import variables as _variables
+from ._base.axes import (  # noqa: F401  (recognised here, kept in core)
     _LAT_NAMES,
     _LAT_UNITS,
     _LON_NAMES,
@@ -53,11 +54,11 @@ from gmpas.axes import (  # noqa: F401  (recognised here, kept in core)
     _norm_units,
     _weak_axis,
 )
-from gmpas.mesh import EARTH_RADIUS
-from gmpas.plot import hov_axis as _hov_axis_core
-from gmpas.raster import target_grid
-from gmpas.series import LRU_SIZE, expand, label_of
-from gmpas.viewer import _overlay, _png, _proj_key, _say_big_gif, data_range
+from ._base.mesh import EARTH_RADIUS
+from ._base.plot import hov_axis as _hov_axis_core
+from ._base.raster import target_grid
+from ._base.series import LRU_SIZE, expand, label_of
+from ._base.viewer import _overlay, _png, _proj_key, _say_big_gif, data_range
 
 #: the sphere a section's distances are measured on: the MPAS one, so a
 #: path is as long here as on a run
@@ -1386,7 +1387,7 @@ class GenericViewer:
 
     def extreme(self, var, time, level, extent, what="max") -> dict:
         """The largest (or smallest) value in `extent`, and where it is."""
-        from gmpas.viewer import _extreme
+        from ._base.viewer import _extreme
 
         da = self._cropped(var, time, level, extent).transpose(self.lat_dim, self.lon_dim)
         values = np.asarray(da.values, dtype=np.float64)
@@ -1397,7 +1398,7 @@ class GenericViewer:
     def profile_at_point(self, lon, lat, var, time) -> dict:
         """The clicked grid point's column, in the shape the MPAS viewer answers
         with. The level coordinate is the file's own when it has one."""
-        from gmpas.viewer import profile_body
+        from ._base.viewer import profile_body
 
         if var not in self.ds.data_vars:
             raise ValueError(f"{var!r} is a derived expression; take the profile "
@@ -1792,7 +1793,8 @@ class GenericViewer:
         runs west to east through the middle of the view.
         """
         import xarray as xr
-        from gmpas import native
+
+        from ._base import native
 
         if var not in self.ds.data_vars:
             raise ValueError(f"{var!r} is a derived expression; take the section "
@@ -1991,7 +1993,7 @@ class GenericViewer:
             return self._draw_hovmoller(fig, var, time, level, extent, cmap, vmin, vmax,
                                         hov)
         if kind == "section":
-            from gmpas import native
+            from ._base import native
 
             da = self.section(var, time, extent, sec)
             ax = fig.add_subplot()
@@ -2043,7 +2045,7 @@ class GenericViewer:
                 getattr(da.plot, method)(ax=ax, x=self.lon_name, y=self.lat_name, **opts)
                 ax.set_title(self._title(var, time, level))
                 return ax
-            from gmpas.plot import _frame
+            from ._base.plot import _frame
 
             lon_vals = np.asarray(da[self.lon_name].values, dtype=float)
             lat_vals = np.asarray(da[self.lat_name].values, dtype=float)
@@ -2307,7 +2309,7 @@ class GenericViewer:
         exports as a pcolormesh on coastlines with labelled gridlines; every
         other kind exports as itself.
         """
-        from gmpas.style import Style
+        from ._base.style import Style
 
         st = Style.preset(style)
         if kind == "map" and var not in self.ds.variables:
@@ -2381,7 +2383,8 @@ class GenericViewer:
             import matplotlib
             matplotlib.use("Agg")
             import matplotlib.pyplot as plt
-            from gmpas.style import Style
+
+            from ._base.style import Style
 
             st = Style.preset("notebook")
             for step in range(n):
