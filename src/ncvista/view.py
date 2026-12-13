@@ -20,6 +20,7 @@ import threading
 from urllib.parse import urlencode
 
 from ._base import script as _script
+from .agent import PLOT_H, PLOT_W
 
 #: what a script may unset with `key =`, back to the file's own default
 _SCALARS = ("var", "time", "level", "kind", "cmap", "vmin", "vmax", "proj", "plon",
@@ -148,12 +149,25 @@ class ViewState:
                 "colour": held.get("colour", {}),
             },
         }
+        out["grid_in_view"] = self._cells(viewer, r, held)
         out["range"] = self._range(viewer, r, held)
         try:
             out["fetch"] = self._urls(viewer, r, held)
         except ValueError as exc:   # a projection that does not frame this box
             out["fetch"] = {"unavailable": str(exc)}
         return out
+
+    @staticmethod
+    def _cells(viewer, r: dict, held: dict) -> dict | None:
+        """How many grid points the view holds along each axis, and where the
+        first and last are, in degrees: lon from west to east, lat from south
+        to north. None in a projection, whose extent is not in degrees."""
+        if held.get("proj"):
+            return None
+        try:
+            return viewer.box_cells(r["extent"])
+        except ValueError as exc:
+            return {"unavailable": str(exc)}
 
     @staticmethod
     def _range(viewer, r: dict, held: dict) -> dict | None:
@@ -208,14 +222,22 @@ class ViewState:
             base.update(centre)
         out = {}
         if r["kind"] == "map":
-            out["frame"] = "/api/frame?" + urlencode(base)
+            width, height = viewer.frame_size(extent=extent, proj=proj or None)
+            out["frame"] = "/api/frame?" + urlencode({**base, "nx": width, "ny": height})
+            # the coastlines, to lay over it: same extent, same size, same projection
+            over = {k: base[k] for k in ("extent", "proj", "plon", "plat", "psp")
+                    if k in base}
+            out["overlay"] = "/api/overlay?" + urlencode(
+                {**over, "nx": width, "ny": height})
         else:
-            plot = {**base, "kind": r["kind"]}
+            width, height = viewer.plot_size(PLOT_W, PLOT_H)
+            plot = {**base, "kind": r["kind"], "w": width, "h": height}
             if r["kind"] == "layers" and held.get("layers"):
                 plot["layers"] = json.dumps(held["layers"], separators=(",", ":"))
             if held.get("point"):
                 plot["lon"], plot["lat"] = held["point"]
             out["plot"] = "/api/plot?" + urlencode(plot)
+        out["size"] = {"width": width, "height": height, "unit": "pixels"}
         out["export_figure"] = "/api/export/figure?" + urlencode(
             {**base, **({"kind": r["kind"]} if r["kind"] != "map" else {})})
         return out

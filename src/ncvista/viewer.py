@@ -59,7 +59,7 @@ from ._base.mesh import EARTH_RADIUS
 from ._base.plot import hov_axis as _hov_axis_core
 from ._base.raster import target_grid
 from ._base.series import LRU_SIZE, expand, label_of
-from ._base.viewer import _overlay, _png, _proj_key, _say_big_gif, data_range
+from ._base.viewer import FRAME_MAX_PX, _overlay, _png, _proj_key, _say_big_gif, data_range
 
 #: the sphere a section's distances are measured on: the MPAS one, so a
 #: path is as long here as on a run
@@ -180,6 +180,11 @@ PLOT_READ_BYTES = 256 * 1024 * 1024
 REDUCE_ASK_BYTES = 1 << 30
 #: how many reduced fields are kept (each is one float64 grid)
 REDUCED_KEPT = 8
+
+#: the longer side of a frame asked for with no size, in pixels: a client with
+#: no window (an agent, `curl`) is not sent the grid's own 5040 x 2521 at 0.1
+#: degrees -- 4.4 MB -- and a grid under this is drawn at its own size
+FRAME_DEFAULT_PX = 2048
 
 #: how many steps a point series draws before it has read them all
 SERIES_PREVIEW = 100
@@ -1105,6 +1110,8 @@ class GenericViewer:
             "lat_dim": self.lat_dim if self.lat_name == self.lat_dim else "",
             "lon_dim": self.lon_dim if self.lon_name == self.lon_dim else "",
             "scanning": self.scanning,
+            "axes": {"lon": self._axis_info(self._lon_file, self.lon_name),
+                     "lat": self._axis_info(self._lat_file, self.lat_name)},
             "home": list(self.home),
             "nx": self.nx,
             "ny": self.ny,
@@ -1372,7 +1379,7 @@ class GenericViewer:
         byte; with them, `palettes.encode`, and `meta["colorbar"]` describes
         the bar the page should draw beside it. With `proj`, (name, params)
         from `ncvista._base.projection`, `extent` is in that projection's units."""
-        nx, ny = nx or self.nx, ny or self.ny
+        nx, ny = self.frame_size(nx, ny, extent, proj)
         if vmin is not None and vmax is not None and vmin > vmax:
             raise ValueError(f"vmin ({vmin:g}) is above vmax ({vmax:g})")
         if var in self.ds.variables and var not in self._spatial_vars():
@@ -1407,6 +1414,94 @@ class GenericViewer:
                                  outside=~on_grid, meta=meta), lo, hi
 
     @staticmethod
+    def _axis_info(values, name: str) -> dict:
+        """One grid axis as the file holds it, index 0 first: where it starts and
+        ends, how many points, the step between them (signed, along the file's
+        order) and whether the points are evenly spaced."""
+        v = np.asarray(values, dtype=np.float64)
+        info = {"name": name, "count": int(v.size),
+                "first": float(v[0]) if v.size else None,
+                "last": float(v[-1]) if v.size else None,
+                "step": None, "order": "single", "regular": True}
+        if v.size > 1:
+            d = np.diff(v)
+            step = float(np.median(d))
+            info.update(step=step, order="increasing" if step > 0 else "decreasing",
+                        regular=bool(np.all(np.abs(d - step) <= 1e-3 * abs(step))))
+        return info
+
+    def box_cells(self, extent) -> dict:
+        """The grid cells whose centres are in `extent` -- the ones `extreme`,
+        `stats` and the netCDF export count -- as how many along each axis and
+        where they start and end: lon from west to east, lat from south to north."""
+        west, east, south, north = self._check_box(extent)
+        lon, lat = np.asarray(self.lon, float), np.asarray(self.lat, float)
+        east_of = np.mod(lon - west, 360.0) if self.cyclic else lon - west
+        in_lon = (east_of >= 0) & (east_of <= east - west)
+        in_lat = (lat >= south) & (lat <= north)
+
+        def axis(values, mask, mid, key):
+            if not mask.any():          # a box inside one cell: the nearest, as the export
+                away = np.abs(values - mid)
+                mask = away == away.min()
+            picked = values[mask]
+            if key == "lon" and self.cyclic:
+                picked = np.sort(np.mod(picked - west, 360.0) + west)
+            step = float(np.median(np.diff(picked))) if picked.size > 1 else None
+            return {"count": int(picked.size), "start": float(picked[0]),
+                    "end": float(picked[-1]), "step": step}
+
+        return {"lon": axis(lon, in_lon, 0.5 * (west + east), "lon"),
+                "lat": axis(lat, in_lat, 0.5 * (south + north), "lat")}
+
+    def frame_size(self, nx=None, ny=None, extent=None, proj=None) -> tuple[int, int]:
+        """The pixel size a map frame of `extent` is drawn at.
+
+        As asked when both are; one asked for gives the other from the extent's
+        shape. With neither, the shape is the extent's own -- a frame covers its
+        extent exactly, so a size of another shape would squash it -- in degrees
+        (the lon/lat map is plain), or in the projection's units with `proj`.
+        The resolution is the grid's own -- a cell is at least a pixel -- raised
+        to at least 512 pixels on the longer side so a small region is a picture,
+        and held to FRAME_DEFAULT_PX. Always within 16 to FRAME_MAX_PX a side, as
+        a request is (`viewer._px`), so what a client is told and what it is drawn
+        at cannot differ. Without an extent: the grid's own shape.
+        """
+        if extent is None:
+            shrink = min(1.0, FRAME_DEFAULT_PX / max(self.nx, self.ny))
+            wide = nx or max(1, round(self.nx * shrink))
+            high = ny or max(1, round(self.ny * shrink))
+        else:
+            west, east, south, north = (float(v) for v in extent)
+            span_x, span_y = east - west, north - south
+            aspect = span_x / span_y if span_x > 0 and span_y > 0 else 1.0
+            if nx and ny:
+                wide, high = nx, ny
+            elif nx or ny:
+                wide, high = (nx, nx / aspect) if nx else (ny * aspect, ny)
+            else:
+                long = 1024.0 if proj is not None else self._native_long(span_x, span_y)
+                wide, high = (long, long / aspect) if aspect >= 1 else (long * aspect, long)
+        return (int(np.clip(round(wide), 16, FRAME_MAX_PX)),
+                int(np.clip(round(high), 16, FRAME_MAX_PX)))
+
+    def _native_long(self, span_x: float, span_y: float) -> float:
+        """Pixels along the longer side of a box of this many degrees at the
+        grid's finest step, a cell at least a pixel: at least 512, at most
+        FRAME_DEFAULT_PX."""
+        steps = [abs(float(np.median(np.diff(axis))))
+                 for axis in (self.lon, self.lat) if axis.size > 1]
+        step = min(steps) if steps else 1.0
+        around = span_x >= 360.0 - 0.5 * step          # the whole circle: no extra cell
+        native = max(span_x, span_y) / step + (0 if around else 1)
+        return min(native * max(1, math.ceil(512 / native)), FRAME_DEFAULT_PX)
+
+    @staticmethod
+    def plot_size(width, height) -> tuple[int, int]:
+        """The pixel size `plot` draws at: as asked, within 200-4000 by 150-3000."""
+        return int(np.clip(width, 200, 4000)), int(np.clip(height, 150, 3000))
+
+    @staticmethod
     def _range(img, vmin, vmax) -> tuple[float, float]:
         if vmin is not None and vmax is not None:
             lo, hi = vmin, vmax
@@ -1425,7 +1520,8 @@ class GenericViewer:
 
     def overlay(self, extent, nx=None, ny=None, proj=None) -> bytes:
         crs = None if proj is None else _projection.make_crs(*proj)
-        return _overlay(extent, nx or self.nx, ny or self.ny, crs=crs)
+        nx, ny = self.frame_size(nx, ny, extent, proj)    # the frame's own size by default
+        return _overlay(extent, nx, ny, crs=crs)
 
     def projected_home(self, name: str, params: dict | None = None) -> dict:
         """The grid framed in a projection, as `viewer.Viewer.projected_home`;
@@ -1544,6 +1640,7 @@ class GenericViewer:
         ok = np.isfinite(values)
         out: dict = {"var": str(var), "time": int(time), "level": int(level),
                      "extent": [float(v) for v in self._check_box(extent)],
+                     "shape": {"lat": int(values.shape[0]), "lon": int(values.shape[1])},
                      "cells": int(values.size), "valid": int(ok.sum()),
                      "missing": int(values.size - ok.sum())}
         if not ok.any():
@@ -1619,12 +1716,14 @@ class GenericViewer:
             n = len(self._steps)
             # A strided pass first, for the same reason the MPAS side has one:
             # the shape is legible long before every file has been opened.
+            first = None
             if publish is not None and n > 2 * SERIES_PREVIEW:
                 stride = np.unique(np.linspace(0, n - 1, SERIES_PREVIEW).astype(int))
-                publish(self._series_values(var, lon, lat, int(level),
-                                            steps=stride, cancel=cancel))
-            return self._series_values(var, lon, lat, int(level),
-                                       progress=progress, cancel=cancel)
+                first = self._series_values(var, lon, lat, int(level),
+                                            steps=stride, cancel=cancel)
+                publish(first)
+            return self._series_values(var, lon, lat, int(level), progress=progress,
+                                       cancel=cancel, known=first)
 
         total = len(self.files)
         found = (self._hov_jobs.result(key, total, work) if blocking
@@ -1906,36 +2005,79 @@ class GenericViewer:
                             attrs=dict(self.ds[var].attrs))
 
     def _series_values(self, var: str, lon: float, lat: float, level: int = 0,
-                       steps=None, progress=None, cancel=None) -> np.ndarray:
+                       steps=None, progress=None, cancel=None, known=None) -> np.ndarray:
         """`var` at one point, as one value per step of the whole series.
 
         Aligned to `self._steps`, so a partial read says which steps it has by
-        leaving the rest NaN rather than by being shorter. One read per file,
-        the lock taken and released per file, as `_series_at` does.
+        leaving the rest NaN rather than by being shorter. Only the steps asked
+        for are read (`steps`; all when None), and not a file's whole series to
+        pick from afterwards. `known` is an earlier partial answer: the steps it
+        already holds are not read again. The lock is held for one block of
+        steps at a time -- a block being whole chunks of the file's time axis --
+        so a frame request waits for a block, not for the series.
         """
         i, j = self._point(lon, lat)
         where = self._file_index(i, j)
-        out = np.full(len(self._steps), np.nan, dtype=np.float64)
+        out = np.full(len(self._steps), np.nan, dtype=np.float64) if known is None \
+            else np.array(known, dtype=np.float64)
         plan: dict = {}
         for index in (range(len(self._steps)) if steps is None else steps):
+            if known is not None and np.isfinite(known[int(index)]):
+                continue
             path, local = self._steps[int(index)]
             plan.setdefault(path, []).append((int(index), int(local)))
         for done, (path, items) in enumerate(plan.items()):
-            if cancel is not None and cancel.is_set():
-                raise _jobs.Cancelled()
-            with self._lock:
-                ds = self._dataset(path, check=path != self.files[0])
-                if var not in ds:
-                    raise KeyError(f"{var!r} not in {path.name}")
-                da = self._pick_levels(ds[var], level).isel(where)
-                vals = np.atleast_1d(np.asarray(da.values, dtype=np.float64))
+            by_local: dict = {}
             for index, local in items:
-                if local < vals.size:
-                    out[index] = vals[local]
+                by_local.setdefault(local, []).append(index)
+            wanted = np.array(sorted(by_local), dtype=np.int64)
+            block = self._series_block(path, var)
+            for group in np.split(wanted, np.flatnonzero(np.diff(wanted // block)) + 1):
+                if cancel is not None and cancel.is_set():
+                    raise _jobs.Cancelled()
+                got, vals = self._point_steps(path, var, level, where, group)
+                for local, value in zip(got, vals, strict=True):
+                    for index in by_local[int(local)]:
+                        out[index] = value
+                _time.sleep(0)               # let a frame request in
             if progress is not None:
                 progress(done + 1, len(plan))
-            _time.sleep(0)                   # let a frame request in
         return out
+
+    def _series_block(self, path, var: str) -> int:
+        """How many steps of a file are read under one hold of the lock: whole
+        chunks of its time axis (so none is decompressed twice), about sixteen
+        steps -- 0.06 s on a file with one step to a chunk."""
+        with self._lock:
+            ds = self._dataset(path, check=path != self.files[0])
+            if var not in ds or not self.time_name or self.time_name not in ds[var].dims:
+                return 1 << 30
+            enc = ds[var].encoding
+            chunks = enc.get("chunksizes") or enc.get("chunks")
+            at = ds[var].dims.index(self.time_name)
+            if chunks and len(chunks) == ds[var].ndim and int(chunks[at]) > 0:
+                return int(chunks[at]) * -(-16 // int(chunks[at]))
+            return 64
+
+    def _point_steps(self, path, var: str, level: int, where: dict, local):
+        """(the steps of `path` that exist, their values at the point), reading
+        only `local`, under the lock."""
+        with self._lock:
+            ds = self._dataset(path, check=path != self.files[0])
+            if var not in ds:
+                raise KeyError(f"{var!r} not in {path.name}")
+            da = self._pick_levels(ds[var], level).isel(where)
+            if self.time_name not in da.dims:        # no time axis: one value, step 0
+                vals = np.atleast_1d(np.asarray(da.values, dtype=np.float64))
+                keep = local[local < vals.size]
+                return keep, vals[keep]
+            keep = local[local < da.sizes[self.time_name]]
+            if keep.size == 0:
+                return keep, np.empty(0)
+            pick = slice(int(keep[0]), int(keep[-1]) + 1) \
+                if keep.size == keep[-1] - keep[0] + 1 else keep
+            vals = np.asarray(da.isel({self.time_name: pick}).values, dtype=np.float64)
+            return keep, np.atleast_1d(vals)
 
     def _profile_at(self, var: str, time: int, lon: float, lat: float):
         """`var` along its level axis at one point and step, as a DataArray."""
@@ -2466,7 +2608,7 @@ class GenericViewer:
         the composite's stack (JSON text or a dict) when `kind` is "layers";
         see `ncvista._base.layers`.
         """
-        width, height = int(np.clip(width, 200, 4000)), int(np.clip(height, 150, 3000))
+        width, height = self.plot_size(width, height)
         return self._render(var, time, level, kind, extent,
                             (width / 100, height / 100), 100, cmap, vmin, vmax, lon, lat,
                             hov, meta, layers, colour, sec)

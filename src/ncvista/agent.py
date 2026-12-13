@@ -72,11 +72,14 @@ ROUTES: tuple[Route, ...] = (
                    "cmap, vmin, vmax, kind, proj, ...); changes only what it names; "
                    "`key =` puts a setting back",
            "reset": "1 to return to the file's own view"}),
-    Route("/api/frame", "one map step as a PNG; the data range is in the X-Range, "
-          "X-Data-Range and X-Colorbar headers",
+    Route("/api/frame", "one map step as a PNG covering `extent` exactly (see "
+          "`images`); its size is in X-Width and X-Height, the data range in "
+          "X-Range, X-Data-Range and X-Colorbar",
           {**_p(_VIEW, "var", "time", "level", "extent", "cmap", "vmin", "vmax",
                 "colour"),
-           "nx": "pixels across (default: the grid's)", "ny": "pixels down",
+           "nx": "pixels across (default: the extent's own shape at the grid's "
+                  "resolution, 512 to 2048 on the longer side)",
+           "ny": "pixels down (one of nx, ny gives the other by the extent's shape)",
            "compress": "PNG compression 0-9 (default 1)", **_PROJ},
           ("var", "extent"), "image/png"),
     Route("/api/plot", "the same data drawn as a plot kind, with axes",
@@ -86,7 +89,8 @@ ROUTES: tuple[Route, ...] = (
                    "contourf, hist, series, layers...). Missing or `auto` is the "
                    "variable's first kind; the one drawn is in the X-Kind header",
            "layers": "JSON list of layers for kind=layers: see `layer_schema`",
-           **_POINT, "w": "pixels across (default 900)", "h": "pixels down (default 560)"},
+           **_POINT, "w": "pixels across (default 900, 200 to 4000)",
+           "h": "pixels down (default 560, 150 to 3000)"},
           ("var", "extent"), "image/png"),
     Route("/api/overlay", "coastlines and map features as a transparent PNG for a frame",
           {"extent": EXTENT, "nx": "pixels across", "ny": "pixels down", **_PROJ},
@@ -198,9 +202,36 @@ def wants_normalising(q: dict) -> bool:
     return False
 
 
+#: /api/plot's size when it is given none (pixels)
+PLOT_W, PLOT_H = 900, 560
+
+IMAGES = ("every image answer says its size in pixels in X-Width and X-Height, "
+          "as the server drew it -- a size asked for beyond what a route allows "
+          "is brought within it, so read the headers, not the request. A map "
+          "frame covers its `extent` exactly: its left edge is west, its top is "
+          "north, and pixel (px, py) is lon = west + (px + 0.5) / width * "
+          "(east - west), lat = north - (py + 0.5) / height * (north - south)")
+
+
+def image_size(body: bytes) -> tuple[int, int] | None:
+    """(width, height) of a PNG or GIF from its header, or None."""
+    if body[:8] == b"\x89PNG\r\n\x1a\n" and len(body) >= 24:
+        return int.from_bytes(body[16:20], "big"), int.from_bytes(body[20:24], "big")
+    if body[:6] in (b"GIF87a", b"GIF89a") and len(body) >= 10:
+        return int.from_bytes(body[6:8], "little"), int.from_bytes(body[8:10], "little")
+    return None
+
+
+def size_headers(body: bytes) -> dict[str, str]:
+    """X-Width and X-Height for an image body: see IMAGES."""
+    size = image_size(body)
+    return {} if size is None else {"X-Width": str(size[0]), "X-Height": str(size[1])}
+
+
 def routes_doc() -> dict:
     return {
         "auth": AUTH, "errors": ERRORS, "vocabulary": VOCABULARY,
+        "images": IMAGES,
         "start": "GET /api/context, then /api/routes; /api/view looks at and changes "
                  "what is shown; /api/meta has the full detail",
         "routes": [{"path": r.path, "summary": r.summary, "returns": r.returns,
@@ -266,7 +297,10 @@ def summary(desc: dict, script_keys: dict[str, str] | None = None) -> dict:
         "file": desc["file"], "files": desc["files"],
         "grid": {"nx": desc["nx"], "ny": desc["ny"], "lon_dim": desc["lon_dim"],
                  "lat_dim": desc["lat_dim"],
-                 "global": not desc["regional"]},
+                 "global": not desc["regional"],
+                 # each axis as the file holds it, index 0 first
+                 **({"lon": desc["axes"]["lon"], "lat": desc["axes"]["lat"]}
+                    if desc.get("axes") else {})},
         "extent": {"west": west, "east": east, "south": south, "north": north},
         "time": {"dim": desc["time_dim"], "steps": desc["steps"],
                  "first": labels[0] if labels else None,
@@ -280,6 +314,17 @@ def summary(desc: dict, script_keys: dict[str, str] | None = None) -> dict:
     }
 
 
+def _axis_line(a: dict, key: str) -> str:
+    """One axis: where index 0 is, where the last index is, the count between."""
+    if a["count"] == 0:
+        return f"{key}: empty"
+    line = f"{a['name'] or key}: {a['count']} points, index 0 = {a['first']:g}"
+    if a["count"] > 1:
+        line += (f", index {a['count'] - 1} = {a['last']:g}, step {a['step']:g} "
+                 f"({a['order']}{'' if a['regular'] else ', uneven'})")
+    return line
+
+
 def context_text(s: dict) -> str:
     g, e, t = s["grid"], s["extent"], s["time"]
     out = [f"# ncvista: {s['file']}",
@@ -287,6 +332,9 @@ def context_text(s: dict) -> str:
            f"{g['lat_dim'] or 'lat'}), {'global' if g['global'] else 'regional'}; "
            f"extent {e['west']:g},{e['east']:g},{e['south']:g},{e['north']:g} "
            f"(west,east,south,north)"]
+    for key in ("lon", "lat"):
+        if key in g:
+            out.append("  " + _axis_line(g[key], key))
     if t["steps"] > 1 or t["first"]:
         out.append(f"time ({t['dim']}): {t['steps']} steps {t['first']} .. {t['last']}"
                    f"{' (still scanning)' if t['scanning'] else ''}; "
@@ -318,6 +366,8 @@ def context_text(s: dict) -> str:
                "x.mean('time')")
     out.append("routes also take the script's words: region= (box or place name), "
                "point=lon,lat, time= as a label")
+    out.append("images: X-Width and X-Height give the pixel size drawn; a frame "
+               "covers its extent exactly, north at the top (see /api/routes `images`)")
     out.append("how: GET /api/routes lists every route and its parameters; "
                "errors are JSON saying what to change")
     return "\n".join(out) + "\n"

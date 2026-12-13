@@ -1684,6 +1684,8 @@ class PageHandler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if ctype in ("image/png", "image/gif"):
+            headers = {**_agent.size_headers(body), **(headers or {})}
         for name, value in (headers or {}).items():
             self.send_header(name, _safe_header_value(str(value)))
         self.end_headers()
@@ -2225,6 +2227,8 @@ def _handler(viewer: Viewer, html: str = ""):
                     self.send_response(200)
                     self.send_header("Content-Type", "image/png")
                     self.send_header("Cache-Control", "no-store")
+                    for name, value in _agent.size_headers(png).items():
+                        self.send_header(name, value)
                     self.send_header("X-Range", f"{lo},{hi}")
                     if colours["meta"].get("data_range"):
                         dlo, dhi = colours["meta"]["data_range"]
@@ -2261,7 +2265,7 @@ def _handler(viewer: Viewer, html: str = ""):
                     return self._send(viewer.plot(
                         q["var"], int(q.get("time", 0)), int(q.get("level", 0)),
                         kind, extent,
-                        int(q.get("w", 900)), int(q.get("h", 560)),
+                        int(q.get("w", _agent.PLOT_W)), int(q.get("h", _agent.PLOT_H)),
                         q.get("cmap") or None,
                         float(q["vmin"]) if q.get("vmin") else None,
                         float(q["vmax"]) if q.get("vmax") else None,
@@ -2320,6 +2324,8 @@ def _handler(viewer: Viewer, html: str = ""):
                         self.send_header("Content-Disposition",
                                          f'attachment; filename="{safe_name}"')
                         self.send_header("Cache-Control", "no-store")
+                        for name, value in _agent.size_headers(body).items():
+                            self.send_header(name, value)
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                         return self.wfile.write(body)
@@ -3824,6 +3830,15 @@ function overlaySize(){
   const fit=v=>Math.max(16, Math.min(OVERLAY_MAX, Math.round(v*OUTSET*dpr)));
   return [fit(r.width||M.nx), fit(r.height||M.ny)];
 }
+// A frame is drawn at the size it is shown, like the coastlines: the map box
+// on screen, outset, at the display's pixel ratio -- and never finer than the
+// data, whose cells it takes by nearest (more pixels than cells x OUTSET show
+// nothing more). On a 0.1 degree grid the data's own size is 5040 x 2521
+// pixels, 4.4 MB and 0.4 s, for a window a quarter of that.
+function frameSize(){
+  const [wx, wy]=overlaySize();
+  return [Math.min(Math.round(M.nx*OUTSET), wx), Math.min(Math.round(M.ny*OUTSET), wy)];
+}
 async function overlay(){
   if(HOLD) return;
   const b=outset(boxOf(view)), [nx, ny]=overlaySize();
@@ -4104,10 +4119,10 @@ async function draw(){
   try{
   if(M.time_statistics && REDUCES.test(cur.name) && !(await reduceReady(ctrl))) return;
   else if(reduceKey){ reduceReady(ctrl).catch(()=>{}); }
-  const b=outset(boxOf(view));
+  const b=outset(boxOf(view)), [fnx, fny]=frameSize();
   const p=new URLSearchParams({var:cur.name,time:$("#time").value,
     level:$("#level").value,extent:b.join(","),cmap:$("#cmap").value,
-    nx:Math.round(M.nx*OUTSET), ny:Math.round(M.ny*OUTSET)});
+    nx:fnx, ny:fny});
   if($("#vmin").value) p.set("vmin",$("#vmin").value);
   if($("#vmax").value) p.set("vmax",$("#vmax").value);
   if(colourParam()) p.set("colour", colourParam());
@@ -4730,7 +4745,7 @@ async function animLoad(key, params){
   const entry=anims.get(key);
   const urls=entry.urls, n=params.total;
   const fetchBox=outset(params.box);
-  const nx=Math.round(M.nx*OUTSET), ny=Math.round(M.ny*OUTSET);
+  const [nx, ny]=frameSize();
   try{
     for(let i=0;i<n;i++){
       if(!anims.has(key)) return;      // cleared out from under this loop

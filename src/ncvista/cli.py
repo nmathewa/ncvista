@@ -241,7 +241,12 @@ def _plot(args) -> int:
     out = Path(args.out)
     out.write_bytes(png)
     if args.json:
-        print(json.dumps({"file": str(out), "view": shown["view"], "shown": shown["shown"],
+        from .agent import image_size
+
+        width, height = image_size(png) or (None, None)
+        print(json.dumps({"file": str(out), "size": {"width": width, "height": height,
+                                                      "unit": "pixels"},
+                          "view": shown["view"], "shown": shown["shown"],
                           "range": shown["range"]}))
     else:
         print(out)

@@ -272,3 +272,80 @@ def test_a_projection_with_no_centre_is_centred_on_the_data_as_the_page_does(ser
                       proj="Orthographic", extent=",".join(str(v) for v in home["extent"]))
     assert bare.read()[:4] == b"\x89PNG"          # the page's own extent, centre implied
     _json(served.get("/api/view", reset=1))
+
+
+def _png_size(data: bytes) -> tuple[int, int]:
+    import struct
+
+    return struct.unpack(">II", data[16:24])
+
+
+def test_every_image_says_its_size_as_drawn(served):
+    """X-Width and X-Height are the PNG's own size -- including when the request
+    asked for more or less than the route allows and was brought within it."""
+    calls = (("/api/frame", dict(var="t", time=0, level=0, extent=HOME, nx=300, ny=150)),
+             ("/api/plot", dict(var="t", time=0, level=0, extent=HOME, kind="contourf",
+                                w=50, h=9000)),               # beyond 200-4000 x 150-3000
+             ("/api/overlay", dict(extent=HOME, nx=320, ny=160)),
+             ("/api/export/figure", dict(var="t", time=0, level=0, extent=HOME)))
+    sizes = {}
+    for path, query in calls:
+        r = served.get(path, **query)
+        data = r.read()
+        sizes[path] = (int(r.headers["X-Width"]), int(r.headers["X-Height"]))
+        assert sizes[path] == _png_size(data), path
+    assert sizes["/api/frame"] == (300, 150)
+    assert sizes["/api/plot"] == (200, 3000)                   # told, not left to guess
+
+
+def test_a_frame_covers_its_extent_exactly_north_at_the_top(served):
+    """The documented geometry: pixel (px, py) is lon = west + (px+.5)/w*(east-west),
+    lat = north - (py+.5)/h*(north-south); checked against the probe."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+
+    west, east, south, north, w, h = 100.0, 140.0, -10.0, 10.0, 160, 80
+    extent = f"{west},{east},{south},{north}"
+    r = served.get("/api/frame", var="t", time=1, level=0, extent=extent, nx=w, ny=h,
+                   cmap="gray")
+    lo, hi = (float(v) for v in r.headers["X-Range"].split(","))
+    grey = np.asarray(Image.open(io.BytesIO(r.read())).convert("L"), float)
+    rng = np.random.default_rng(0)
+    for _ in range(25):
+        px, py = int(rng.integers(0, w)), int(rng.integers(0, h))
+        lon = west + (px + 0.5) / w * (east - west)
+        lat = north - (py + 0.5) / h * (north - south)
+        value = _json(served.get("/api/probe", var="t", time=1, level=0, lon=lon, lat=lat))
+        want = 255 * np.clip((value["value"] - lo) / (hi - lo), 0, 1)
+        assert abs(grey[py, px] - want) < 2.0
+
+
+def test_the_agent_is_told_where_each_axis_starts_and_how_many_points(served):
+    facts = _json(served.get("/api/context", format="json"))["grid"]
+    lon, lat = facts["lon"], facts["lat"]
+    assert lon["count"] == facts["nx"] and lat["count"] == facts["ny"]
+    assert lon["first"] == 0.0 and lon["last"] == 350.0 and lon["step"] == 10.0
+    assert lat["first"] == 30.0 and lat["order"] == "decreasing" and lat["step"] < 0
+    text = served.get("/api/context").read().decode()
+    assert f"{lon['count']} points, index 0 = 0" in text and "decreasing" in text
+    # and for the view: how many points it holds, agreeing with what is exported
+    box = _json(served.get("/api/view", text="region = 100,140,-10,10"))["grid_in_view"]
+    data = _json(served.get("/api/data", var="t", time=0, level=0, extent="100,140,-10,10"))
+    assert (box["lat"]["count"], box["lon"]["count"]) == (
+        data["shape"]["lat"], data["shape"]["lon"])
+    assert box["lon"]["start"] == 100.0 and box["lon"]["end"] == 140.0
+    _json(served.get("/api/view", reset=1))
+
+
+def test_the_view_gives_the_size_of_the_image_its_url_draws(served):
+    _json(served.get("/api/view", reset=1))
+    for text in ("kind = map", "kind = contourf"):
+        got = _json(served.get("/api/view", text=text))
+        url = got["fetch"].get("frame") or got["fetch"]["plot"]
+        r = served.get(url)
+        told = (got["fetch"]["size"]["width"], got["fetch"]["size"]["height"])
+        assert told == _png_size(r.read()) == (int(r.headers["X-Width"]),
+                                               int(r.headers["X-Height"]))
+    _json(served.get("/api/view", reset=1))
