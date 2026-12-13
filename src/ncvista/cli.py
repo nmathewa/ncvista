@@ -18,6 +18,7 @@ options are noted as meaningless in a browser. None is silently ignored.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -135,11 +136,28 @@ def _view(args) -> int:
     return 0
 
 
+def _info_json(gv) -> int:
+    """`vista info --json`: the file as data, or {"error": ...} and exit 1."""
+    import json
+
+    from . import agent
+    from ._base import script
+
+    if gv.needs_setup:
+        print(json.dumps({"error": f"this file's grid has not been worked out: "
+                                   f"{gv.setup_problem}"}))
+        return 1
+    print(json.dumps(agent.summary(gv.describe(), script.keys())))
+    return 0
+
+
 def _info(args) -> int:
     from .viewer import GenericViewer
 
     gv = GenericViewer(args.path)
     try:
+        if args.json:
+            return _info_json(gv)
         print(f"# {gv.title}")
         if gv.needs_setup:
             print(f"grid      : not worked out -- {gv.setup_problem}")
@@ -164,8 +182,28 @@ def _info(args) -> int:
     return 0
 
 
+def _plot_script(args) -> str:
+    """The flags as script lines, then `--script` (a file, or the text itself),
+    so that what a script says wins over a flag."""
+    lines = [f"var = {args.var}"]
+    for key, value in (("time", args.time), ("level", args.level), ("region", args.region),
+                       ("kind", args.kind), ("cmap", args.cmap), ("vmin", args.vmin),
+                       ("vmax", args.vmax)):
+        if value not in (None, ""):
+            lines.append(f"{key} = {value}")
+    if args.script:
+        given = Path(args.script)
+        lines.append(given.read_text() if "\n" not in args.script and given.is_file()
+                     else args.script)
+    return "\n".join(lines)
+
+
 def _plot(args) -> int:
     """One step, as the viewer's figure export draws it."""
+    import json
+
+    from ._base import script
+    from .view import ViewState
     from .viewer import GenericViewer
 
     if args.vmin is not None and args.vmax is not None and args.vmin >= args.vmax:
@@ -174,17 +212,39 @@ def _plot(args) -> int:
         return 1
     gv = GenericViewer(args.path, strict=True)
     try:
-        if args.var not in gv.ds:
-            print(f"{args.var!r} not in {_shown(args.path)}. Variables: "
-                  f"{list(gv.ds.data_vars)[:20]}", file=sys.stderr)
+        if gv.needs_setup:
+            print(f"vista: this file's grid has not been worked out: {gv.setup_problem}",
+                  file=sys.stderr)
             return 1
-        png = gv.figure(args.var, args.time, args.level, gv.home,
-                        args.cmap or "viridis", args.vmin, args.vmax, style=args.style)
+        meta = gv.describe()
+        view = ViewState()
+        try:
+            view.apply(_plot_script(args), meta)
+        except script.ScriptError as exc:
+            print(f"vista: {exc}", file=sys.stderr)
+            return 1
+        held, now = view.current(meta)
+        if held.get("proj"):
+            print(f"vista: proj = {held['proj']}: vista plot draws the lon/lat map; "
+                  f"the browser draws other projections", file=sys.stderr)
+            return 1
+        point = held.get("point") or (None, None)
+        png = gv.figure(
+            now["var"], now["time"], now["level"], now["extent"],
+            held.get("cmap") or "viridis", held.get("vmin"), held.get("vmax"),
+            style=args.style, kind=now["kind"], lon=point[0], lat=point[1],
+            layers=json.dumps(held["layers"]) if held.get("layers") else None,
+            colour=json.dumps(held["colour"]) if held.get("colour") else None)
+        shown = view.describe(gv, meta)
     finally:
         gv.close()
     out = Path(args.out)
     out.write_bytes(png)
-    print(out)
+    if args.json:
+        print(json.dumps({"file": str(out), "view": shown["view"], "shown": shown["shown"],
+                          "range": shown["range"]}))
+    else:
+        print(out)
     return 0
 
 
@@ -207,6 +267,9 @@ def _parser(command: str) -> argparse.ArgumentParser:
                        help="file, directory, or glob (quoted or not)")
         p.add_argument("--limit", type=int, default=40,
                        help="list at most this many fields (default 40)")
+        p.add_argument("--json", action="store_true",
+                       help="the same facts as JSON, as /api/context?format=json "
+                            "answers (no --limit)")
         p.set_defaults(func=_info)
         return p
     if command == "fetch-coastlines":
@@ -221,14 +284,29 @@ def _parser(command: str) -> argparse.ArgumentParser:
     if command == "plot":
         p = argparse.ArgumentParser(prog="vista plot", description="one step to a PNG")
         p.add_argument("path", nargs="+", metavar="PATH")
-        p.add_argument("var", help="the field to plot")
+        p.add_argument("var", help="the field to plot, or an expression such as "
+                                   "'t2m - 273.15'")
         p.add_argument("-o", "--out", default="plot.png", help="output path")
-        p.add_argument("-t", "--time", type=int, default=0)
-        p.add_argument("-l", "--level", type=int, default=0)
+        p.add_argument("-t", "--time", default=None,
+                       help="a step number (0 first, -1 last) or its label (default 0)")
+        p.add_argument("-l", "--level", type=int, default=None,
+                       help="a level number, 0 first (default 0)")
+        p.add_argument("-r", "--region", default=None,
+                       help="west,east,south,north in degrees, or a place name "
+                            "(default: the whole file)")
+        p.add_argument("-k", "--kind", default=None,
+                       help="the plot: map (default), contourf, contour, pcolormesh, "
+                            "hist, series, ...")
         p.add_argument("--cmap", default="")
         p.add_argument("--vmin", type=float, default=None)
         p.add_argument("--vmax", type=float, default=None)
         p.add_argument("--style", default="paper")
+        p.add_argument("--script", default=None, metavar="TEXT_OR_FILE",
+                       help="a view written as `key = value` lines, as in the browser's "
+                            "script box; it wins over the flags above")
+        p.add_argument("--json", action="store_true",
+                       help="print what was drawn as JSON (the view, its resolved step "
+                            "and level, the range of values) instead of the path")
         p.set_defaults(func=_plot)
         return p
     p = argparse.ArgumentParser(
@@ -277,6 +355,17 @@ def main(argv=None) -> int:
     except (OSError, ValueError, ModuleNotFoundError) as exc:
         print(f"vista: {exc}", file=sys.stderr)
         return 1
+    except (KeyError, IndexError, NotImplementedError) as exc:
+        from .agent import error_body
+
+        print(f"vista: {error_body(exc)[1]['error']}", file=sys.stderr)
+        return 1
+    except Exception as exc:                    # a fault: say so, without a traceback
+        if os.environ.get("VISTA_DEBUG"):
+            raise
+        print(f"vista: {type(exc).__name__}: {exc} (VISTA_DEBUG=1 shows the traceback)",
+              file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

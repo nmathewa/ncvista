@@ -25,6 +25,15 @@ def test_info_names_the_grid_steps_and_fields(nc, capsys):
     assert "steps     : 4" in out and "t " in out
 
 
+def test_info_json_is_the_context_as_data(nc, capsys):
+    import json
+
+    assert cli.main(["info", "--json", str(nc)]) == 0
+    facts = json.loads(capsys.readouterr().out)
+    assert facts["grid"]["nx"] == 36 and facts["time"]["steps"] == 4
+    assert {"t", "u", "v"} <= {v["name"] for v in facts["variables"]}
+
+
 def test_plot_writes_a_png(nc, tmp_path):
     out = tmp_path / "t.png"
     assert cli.main(["plot", str(nc), "t", "-o", str(out)]) == 0
@@ -77,3 +86,29 @@ def test_autoscale_is_applied():
 @pytest.mark.xfail(strict=True, reason="planned: ncview's -frames, every step to a PNG")
 def test_frames_is_applied():
     assert cli.NCVIEW["-frames"][1] == "applied"
+
+
+def test_plot_takes_the_scripts_words_and_says_what_it_drew(nc, tmp_path, capsys):
+    import json
+
+    out = tmp_path / "t.png"
+    args = ["-t", "-1", "-l", "1", "-r", "100,140,-10,10", "-k", "contourf", "-o", str(out)]
+    assert cli.main(["plot", str(nc), "t", *args, "--json"]) == 0
+    said = json.loads(capsys.readouterr().out)
+    assert out.read_bytes()[:4] == b"\x89PNG" and said["file"] == str(out)
+    shown = said["shown"]
+    assert shown["time"]["index"] == 3 and shown["level"]["index"] == 1
+    assert shown["extent"] == [100, 140, -10, 10] and shown["kind"] == "contourf"
+    assert cli.main(["plot", str(nc), "t * 2", "-o", str(out)]) == 0     # an expression
+    assert out.read_bytes()[:4] == b"\x89PNG"
+
+
+def test_plot_that_cannot_be_drawn_is_a_line_not_a_traceback(nc, tmp_path, capsys):
+    for args, says in ((["-t", "9999"], "step 9999"), (["-l", "9"], "level"),
+                       (["--script", "kind = bogus"], "bogus"),
+                       (["--script", "proj = Orthographic"], "lon/lat")):
+        assert cli.main(["plot", str(nc), "t", "-o", str(tmp_path / "x.png"), *args]) == 1
+        err = capsys.readouterr().err
+        assert err.startswith("vista: ") and says in err and "Traceback" not in err
+    assert cli.main(["plot", str(nc), "nope", "-o", str(tmp_path / "x.png")]) == 1
+    assert "not a variable" in capsys.readouterr().err

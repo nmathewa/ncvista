@@ -42,6 +42,8 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
 import numpy as np
 
+from .. import agent as _agent
+from .. import view as _view
 from . import _addons, naturalearth, timing
 from . import colour as _colour
 from . import data as _data
@@ -1546,16 +1548,12 @@ class _Server(ThreadingHTTPServer):
 
 
 def _error_reply(handler, exc) -> None:
-    """A request that failed, answered: what was asked that cannot be -- a
-    ValueError, KeyError or IndexError -- as 400 in plain words; anything
-    else as 500, named by its type."""
-    mistake = isinstance(exc, (ValueError, KeyError, IndexError, NotImplementedError))
-    said = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
-    if isinstance(exc, IndexError):
-        said = "a step or level outside what this file has"
-    body = json.dumps({"error": str(said) if mistake
-                       else f"{type(exc).__name__}: {exc}"}).encode()
-    handler.send_response(400 if mistake else 500)
+    """A request that failed, answered as JSON (see agent.error_body): 400 for
+    what was asked that cannot be, with the words to correct it; 500 for a
+    fault, named by its type."""
+    status, said = _agent.error_body(exc, urlparse(handler.path).path)
+    body = json.dumps(said).encode()
+    handler.send_response(status)
     handler.send_header("Content-Type", "application/json")
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
@@ -1651,7 +1649,7 @@ class PageHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return False
-        body = (b"This gmpas server needs its access link. Open the address gmpas "
+        body = (b"This ncvista server needs its access link. Open the address ncvista "
                 b"printed when it started -- it ends in ?token=...\n")
         self.send_response(403)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -1674,7 +1672,7 @@ class PageHandler(BaseHTTPRequestHandler):
             return False
         return self._token_ok()
 
-    def _send(self, body: bytes, ctype: str, status: int = 200):
+    def _send(self, body: bytes, ctype: str, status: int = 200, headers: dict | None = None):
         compress = _gzip_wanted(self.headers.get("Accept-Encoding", ""), ctype, len(body))
         if compress:
             body = gzip.compress(body, compresslevel=6, mtime=0)
@@ -1686,6 +1684,8 @@ class PageHandler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for name, value in (headers or {}).items():
+            self.send_header(name, _safe_header_value(str(value)))
         self.end_headers()
         self.wfile.write(body)
 
@@ -1831,6 +1831,18 @@ def _proj_params(q: dict, viewer) -> tuple[str, dict]:
     if not getattr(viewer, "supports_projection", False):
         raise ValueError("this viewer does not draw projected frames")
     name = q["proj"]
+    if not any(q.get(k) for k in ("plon", "plat", "psp")) \
+            and hasattr(viewer, "projected_home"):
+        # no centre given: where the page's own select puts it, on the data
+        # (`auto` too, which names the projection the data's box calls for)
+        home = viewer.projected_home(name if name == "auto" or name in NAMES else "auto")
+        if name == "auto" or name in NAMES:
+            params = {out: home[key] for key, out in (("plon", "central_longitude"),
+                                                       ("plat", "central_latitude"))
+                      if home.get(key) is not None}
+            if home.get("psp"):
+                params["standard_parallels"] = tuple(home["psp"])
+            return home["proj"], params
     if name not in NAMES:
         raise ValueError(f"unknown projection {name!r}; one of {', '.join(NAMES)}")
     params: dict = {}
@@ -2088,6 +2100,7 @@ def _handler(viewer: Viewer, html: str = ""):
     """Routes for one run. `html` overrides the page, which is how the
     dashboard splices its source switcher in without forking `PAGE`."""
     html = _dressed(html or PAGE)
+    held = _view.ViewState()               # /api/view: one view per server
 
     class Handler(PageHandler):
         def do_POST(self):
@@ -2129,8 +2142,20 @@ def _handler(viewer: Viewer, html: str = ""):
             url = urlparse(self.path)
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
             try:
+                if url.path.startswith("/api/") and _agent.wants_normalising(q) \
+                        and url.path != "/api/script":
+                    q = _agent.normalise(q, viewer.describe())
                 if url.path == "/":
                     return self._send(html.encode(), "text/html; charset=utf-8")
+                if url.path == "/api/routes":
+                    return self._send(json.dumps(_agent.routes_doc()).encode(),
+                                      "application/json")
+                if url.path == "/api/context" and not getattr(viewer, "needs_setup", False):
+                    facts = _agent.summary(viewer.describe(), _script.keys())
+                    if q.get("format") == "json":
+                        return self._send(json.dumps(facts).encode(), "application/json")
+                    return self._send(_agent.context_text(facts).encode(),
+                                      "text/plain; charset=utf-8")
                 if url.path == "/api/status":
                     # cheap: how the time axis stands while the scan runs
                     return self._send(json.dumps({
@@ -2162,6 +2187,19 @@ def _handler(viewer: Viewer, html: str = ""):
                         f"this file's grid has not been worked out yet: "
                         f"{viewer.setup_problem} Choose the dimensions in the "
                         f"panel on the right.")
+                if url.path == "/api/view":
+                    try:
+                        if q.get("reset") == "1":
+                            held.reset()
+                        notes = held.apply(q["text"], viewer.describe()) \
+                            if q.get("text") else []
+                    except _script.ScriptError as exc:
+                        return self._send(json.dumps({"error": str(exc)}).encode(),
+                                          "application/json", 400)
+                    out = held.describe(viewer, viewer.describe())
+                    if notes:
+                        out["notes"] = notes
+                    return self._send(json.dumps(out).encode(), "application/json")
                 if url.path == "/api/frame":
                     extent = [float(v) for v in q["extent"].split(",")]
                     # colour options only for a viewer that has them (--generic);
@@ -2217,15 +2255,18 @@ def _handler(viewer: Viewer, html: str = ""):
                     hov_viewer = hasattr(viewer, "hovmoller_progress")
                     if q.get("kind") == "hovmoller" and hov_viewer:
                         return _serve_hovmoller(self, viewer, q, extent)
+                    kind = q.get("kind") or "auto"
+                    if kind == "auto" and "auto" not in viewer.kinds(q["var"]):
+                        kind = viewer.kinds(q["var"])[0]    # the variable's own default
                     return self._send(viewer.plot(
                         q["var"], int(q.get("time", 0)), int(q.get("level", 0)),
-                        q.get("kind", "auto"), extent,
+                        kind, extent,
                         int(q.get("w", 900)), int(q.get("h", 560)),
                         q.get("cmap") or None,
                         float(q["vmin"]) if q.get("vmin") else None,
                         float(q["vmax"]) if q.get("vmax") else None,
                         **{k: v for k, v in _plot_extras(q).items() if k != "kind"}),
-                        "image/png")
+                        "image/png", headers={"X-Kind": kind})
                 if url.path == "/api/overlay":
                     extent = [float(v) for v in q["extent"].split(",")]
                     # sized by the browser's map box; the cap keeps a request
@@ -2332,6 +2373,11 @@ def _handler(viewer: Viewer, html: str = ""):
                         q["var"], int(q.get("time", 0)), int(q.get("level", 0)),
                         [float(v) for v in q["extent"].split(",")], q.get("what", "max"))
                     return self._send(json.dumps(out).encode(), "application/json")
+                if url.path == "/api/data" and hasattr(viewer, "stats"):
+                    out = viewer.stats(
+                        q["var"], int(q.get("time", 0)), int(q.get("level", 0)),
+                        [float(v) for v in q["extent"].split(",")])
+                    return self._send(json.dumps(out).encode(), "application/json")
                 if url.path == "/api/profile" and hasattr(viewer, "profile_at_point"):
                     out = viewer.profile_at_point(float(q["lon"]), float(q["lat"]),
                                                   q["var"], int(q.get("time", 0)))
@@ -2344,6 +2390,9 @@ def _handler(viewer: Viewer, html: str = ""):
                 return None
             except Exception as exc:                      # surface, don't hang
                 return _error_reply(self, exc)
+            if url.path.startswith("/api/"):
+                return self._send(json.dumps(_agent.unknown_path(url.path)).encode(),
+                                  "application/json", 404)
             self.send_error(404)
 
     return Handler

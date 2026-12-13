@@ -1499,6 +1499,70 @@ class GenericViewer:
             inside = mid == mid.min()
         return _extreme(values, np.isfinite(values) & inside, lon, lat, what)
 
+    def _map_cells(self, var, time, level, extent):
+        """One step's cells whose centres are in `extent`, with their own
+        values and coordinates; the cell nearest the middle of a box inside one
+        cell. Named for the variable (an expression gets a name netCDF takes)."""
+        self._check_level(var, level)
+        west, east, south, north = extent = self._check_box(extent)
+        da = self._cropped(var, time, level, extent)
+        lat = np.asarray(da[self.lat_name].values, float)
+        lon = np.asarray(da[self.lon_name].values, float)
+        east_of = np.mod(lon - west, 360.0) if self.cyclic else lon - west
+        in_lon = (east_of >= 0) & (east_of <= east - west)
+        in_lat = (lat >= south) & (lat <= north)
+        if not in_lon.any():
+            away = np.abs(lon - 0.5 * (west + east))
+            in_lon = away == away.min()
+        if not in_lat.any():
+            away = np.abs(lat - 0.5 * (south + north))
+            in_lat = away == away.min()
+        da = da.isel({self.lat_dim: np.flatnonzero(in_lat),
+                      self.lon_dim: np.flatnonzero(in_lon)})
+        name = re.sub(r"\W+", "_", str(var)).strip("_") or "field"
+        da = da.rename(name)
+        if var not in self.ds.data_vars:
+            da.attrs = {"long_name": str(var)}
+        return da
+
+    def stats(self, var, time, level, extent) -> dict:
+        """The count, mean, standard deviation and range of the cells whose
+        centres are in `extent`, one step and level.
+
+        The mean and standard deviation come twice, named for what they are:
+        `area_weighted` (each cell by cos(latitude), the cell's share of the
+        sphere on a regular grid) and `unweighted` (each cell alike, as
+        xarray's .mean() gives). Both are population statistics (ddof 0) over
+        the cells that hold a value; a cell with none is counted in `missing`.
+        """
+        da = self._map_cells(var, time, level, extent)
+        da = da.transpose(self.lat_dim, self.lon_dim)
+        values = np.asarray(da.values, dtype=np.float64)
+        weights = np.broadcast_to(
+            np.cos(np.radians(np.asarray(da[self.lat_name].values, float)))[:, None],
+            values.shape)
+        ok = np.isfinite(values)
+        out: dict = {"var": str(var), "time": int(time), "level": int(level),
+                     "extent": [float(v) for v in self._check_box(extent)],
+                     "cells": int(values.size), "valid": int(ok.sum()),
+                     "missing": int(values.size - ok.sum())}
+        if not ok.any():
+            return {**out, "mean": None, "std": None, "min": None, "max": None}
+        x, w = values[ok], weights[ok]
+        mean = float(x.mean())
+        std = float(x.std())
+        if w.sum() > 0:
+            wmean = float((w * x).sum() / w.sum())
+            wstd = float(np.sqrt((w * (x - wmean) ** 2).sum() / w.sum()))
+        else:                           # a box that is only the pole's own row
+            wmean = wstd = None
+        return {**out,
+                "mean": {"area_weighted": wmean, "unweighted": mean},
+                "std": {"area_weighted": wstd, "unweighted": std},
+                "min": float(x.min()), "max": float(x.max()),
+                "note": "population statistics (ddof 0) over cells that hold a "
+                        "value; area_weighted uses cos(latitude)"}
+
     def profile_at_point(self, lon, lat, var, time) -> dict:
         """The clicked grid point's column, in the shape the MPAS viewer answers
         with. The level coordinate is the file's own when it has one."""
@@ -2523,14 +2587,19 @@ class GenericViewer:
     def netcdf(self, var, time, level, extent, nx=None, ny=None, kind=None,
                lon=None, lat=None, hov=None, layers=None, colour=None,
                sec=None) -> bytes:
-        """The numbers behind a Hovmöller or a section, as netCDF. Other
-        kinds: not yet."""
-        if kind not in ("hovmoller", "section"):
+        """The numbers behind a map, a Hovmöller or a section, as netCDF. A map
+        is the grid's own cells (not resampled to pixels) whose centres are in
+        `extent`, as `extreme` counts them; its step and level stay as scalar
+        coordinates. Other kinds: not yet."""
+        if kind in (None, "map"):
+            kind, da = "map", self._map_cells(var, time, level, extent)
+        elif kind not in ("hovmoller", "section"):
             raise NotImplementedError(
-                "netCDF export of a lat/lon grid is implemented for the Hovmöller "
-                "and the section only")
-        da = self.section(var, time, extent, sec) if kind == "section" \
-            else self._hov_result(var, level, hov, extent)
+                "netCDF export is implemented for the map, the Hovmöller and the "
+                "section")
+        else:
+            da = self.section(var, time, extent, sec) if kind == "section" \
+                else self._hov_result(var, level, hov, extent)
         ds = da.to_dataset()
         ds.attrs.update(source=", ".join(f.name for f in self.files[:20]) +
                         (" ..." if len(self.files) > 20 else ""),
