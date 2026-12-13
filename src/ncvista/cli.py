@@ -4,6 +4,7 @@
                                   read as one time axis)
     vista info FILE...            the grid, the steps and the fields
     vista plot FILE... VAR        one step to a PNG
+    vista fetch-coastlines        fetch the map layers once, for offline use
 
 `vista FILE` needs no gmpas. Installed beside gmpas, ncvista is also its
 lat/lon add-on: `gmpas view FILE` reaches the same viewer.
@@ -22,7 +23,7 @@ from pathlib import Path
 
 #: the default port: gmpas uses 8765, so the two can run side by side
 DEFAULT_PORT = 8766
-COMMANDS = ("info", "plot")
+COMMANDS = ("info", "plot", "fetch-coastlines")
 
 #: ncview 2.1's options (`ncview -h`): name -> (how many values, what vista
 #: does with it). "applied" options are read in `_ncview_view`.
@@ -142,7 +143,7 @@ def _info(args) -> int:
         print(f"# {gv.title}")
         if gv.needs_setup:
             print(f"grid      : not worked out -- {gv.setup_problem}")
-            return 0
+            return 1
         lo, hi, la, lb = gv.home
         print(f"grid      : {gv.ny} x {gv.nx} ({gv.lat_name}, {gv.lon_name}), "
               f"{'global' if gv.cyclic else 'regional'}")
@@ -187,6 +188,17 @@ def _plot(args) -> int:
     return 0
 
 
+def _fetch_coastlines(args) -> int:
+    """Fetch every map layer at every scale: on a machine with internet,
+    before vista is used where there is none."""
+    from ._base import naturalearth
+
+    missing = naturalearth.fetch_all()
+    if missing:
+        print(f"vista: {missing} layer(s) could not be fetched", file=sys.stderr)
+    return 1 if missing else 0
+
+
 def _parser(command: str) -> argparse.ArgumentParser:
     if command == "info":
         p = argparse.ArgumentParser(prog="vista info",
@@ -196,6 +208,15 @@ def _parser(command: str) -> argparse.ArgumentParser:
         p.add_argument("--limit", type=int, default=40,
                        help="list at most this many fields (default 40)")
         p.set_defaults(func=_info)
+        return p
+    if command == "fetch-coastlines":
+        p = argparse.ArgumentParser(
+            prog="vista fetch-coastlines",
+            description="Fetch the coastlines and map features (Natural Earth) at every "
+                        "scale, on a machine with internet, for use where there is none. "
+                        "They go to cartopy's data folder; set CARTOPY_DATA_DIR to read "
+                        "them from a copied folder instead.")
+        p.set_defaults(func=_fetch_coastlines)
         return p
     if command == "plot":
         p = argparse.ArgumentParser(prog="vista plot", description="one step to a PNG")

@@ -42,7 +42,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
 import numpy as np
 
-from . import _addons, timing
+from . import _addons, naturalearth, timing
 from . import colour as _colour
 from . import data as _data
 from . import derive as _derive
@@ -210,11 +210,12 @@ def _overlay_projected(extent, nx: int, ny: int, crs) -> bytes:
     fig = plt.figure(figsize=(nx / 100, ny / 100), dpi=100)
     ax = _projected_axes(fig, extent, crs)
     # the scale follows the width on the ground, about a degree per 111 km
-    coast = cfeature.NaturalEarthFeature("physical", "coastline",
-                                         coast_scale(abs(x1 - x0) / 111_000.0),
-                                         facecolor="none")
-    ax.add_feature(coast, linewidth=1.8, edgecolor="#ffffff", alpha=0.45)
-    ax.add_feature(coast, linewidth=0.7, edgecolor="#111")
+    scale = naturalearth.pick("physical", "coastline", coast_scale(abs(x1 - x0) / 111_000.0))
+    if scale:
+        coast = cfeature.NaturalEarthFeature("physical", "coastline", scale,
+                                             facecolor="none")
+        ax.add_feature(coast, linewidth=1.8, edgecolor="#ffffff", alpha=0.45)
+        ax.add_feature(coast, linewidth=0.7, edgecolor="#111")
     ax.patch.set_alpha(0)
     ax.spines["geo"].set_visible(False)
     buf = io.BytesIO()
@@ -406,7 +407,9 @@ def _coast_on_disk(scale: str) -> bool:
     try:
         d = Downloader.from_config(("shapefiles", "natural_earth", scale,
                                     "physical", "coastline"))
-        return bool(d.pre_downloaded_path(fmt)) or Path(d.target_path(fmt)).exists()
+        # pre_downloaded_path is where such a file would be, whether or not it is
+        pre = d.pre_downloaded_path(fmt)
+        return bool(pre and Path(pre).exists()) or Path(d.target_path(fmt)).exists()
     except Exception:
         return False
 
@@ -471,11 +474,12 @@ def _overlay(extent, nx: int, ny: int, crs=None) -> bytes:
 
     # a light halo under the dark line: without it a coast vanishes over
     # the dark end of a colormap (land at 0 in viridis is near-black)
-    coast = cfeature.NaturalEarthFeature("physical", "coastline",
-                                         coast_scale(lon_max - lon_min),
-                                         facecolor="none")
-    ax.add_feature(coast, linewidth=1.8, edgecolor="#ffffff", alpha=0.45)
-    ax.add_feature(coast, linewidth=0.7, edgecolor="#111")
+    scale = naturalearth.pick("physical", "coastline", coast_scale(lon_max - lon_min))
+    if scale:                       # offline with none on disk: no coast, said once
+        coast = cfeature.NaturalEarthFeature("physical", "coastline", scale,
+                                             facecolor="none")
+        ax.add_feature(coast, linewidth=1.8, edgecolor="#ffffff", alpha=0.45)
+        ax.add_feature(coast, linewidth=0.7, edgecolor="#111")
     ax.patch.set_alpha(0)
     ax.spines["geo"].set_visible(False)
 
@@ -1545,7 +1549,7 @@ def _error_reply(handler, exc) -> None:
     """A request that failed, answered: what was asked that cannot be -- a
     ValueError, KeyError or IndexError -- as 400 in plain words; anything
     else as 500, named by its type."""
-    mistake = isinstance(exc, (ValueError, KeyError, IndexError))
+    mistake = isinstance(exc, (ValueError, KeyError, IndexError, NotImplementedError))
     said = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
     if isinstance(exc, IndexError):
         said = "a step or level outside what this file has"
@@ -1637,7 +1641,7 @@ class PageHandler(BaseHTTPRequestHandler):
             # this page's own move is this site's, and carries it
             where = _html.escape(url.path + (f"?{rest}" if rest else ""), quote=True)
             body = (f'<!doctype html><meta http-equiv="refresh" content="0;url={where}">'
-                    f'<a href="{where}">open gmpas</a>\n').encode()
+                    f'<a href="{where}">open ncvista</a>\n').encode()
             self.send_response(200)
             self.send_header("Set-Cookie", f"{name}={token}; Path=/; HttpOnly; "
                                            f"SameSite=Strict")
@@ -2722,8 +2726,8 @@ def serve(data_path, mesh_path="", port=8765, nx=1200, ny=700, open_browser=Fals
 
 
 PAGE = """<!doctype html>
-<html><head><meta charset="utf-8"><title>gmpas view</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20112%20112%22%20width%3D%22112%22%20height%3D%22112%22%20role%3D%22img%22%20aria-label%3D%22gmpas%22%3E%3CclipPath%20id%3D%22m565649%22%3E%3Cpath%20d%3D%22M105.28%2C56.00%20L80.64%2C98.68%20L31.36%2C98.68%20L6.72%2C56.00%20L31.36%2C13.32%20L80.64%2C13.32%20Z%22%2F%3E%3C%2FclipPath%3E%3Cg%20clip-path%3D%22url%28%23m565649%29%22%3E%3Cpath%20d%3D%22M43.14%2C37.44%20L33.50%2C54.14%20L14.22%2C54.14%20L4.58%2C37.44%20L14.22%2C20.74%20L33.50%2C20.74%20Z%22%20fill%3D%22%234a90d9%22%20opacity%3D%220.53%22%2F%3E%3Cpath%20d%3D%22M43.14%2C74.56%20L33.50%2C91.26%20L14.22%2C91.26%20L4.58%2C74.56%20L14.22%2C57.86%20L33.50%2C57.86%20Z%22%20fill%3D%22%234a90d9%22%20opacity%3D%220.53%22%2F%3E%3Cpath%20d%3D%22M75.28%2C18.89%20L65.64%2C35.59%20L46.36%2C35.59%20L36.72%2C18.89%20L46.36%2C2.19%20L65.64%2C2.19%20Z%22%20fill%3D%22%234a90d9%22%20opacity%3D%220.53%22%2F%3E%3Cpath%20d%3D%22M75.28%2C56.00%20L65.64%2C72.70%20L46.36%2C72.70%20L36.72%2C56.00%20L46.36%2C39.30%20L65.64%2C39.30%20Z%22%20fill%3D%22%234a90d9%22%20opacity%3D%221.00%22%2F%3E%3Cpath%20d%3D%22M75.28%2C93.11%20L65.64%2C109.81%20L46.36%2C109.81%20L36.72%2C93.11%20L46.36%2C76.41%20L65.64%2C76.41%20Z%22%20fill%3D%22%234a90d9%22%20opacity%3D%220.53%22%2F%3E%3Cpath%20d%3D%22M107.42%2C37.44%20L97.78%2C54.14%20L78.50%2C54.14%20L68.86%2C37.44%20L78.50%2C20.74%20L97.78%2C20.74%20Z%22%20fill%3D%22%234a90d9%22%20opacity%3D%220.53%22%2F%3E%3Cpath%20d%3D%22M107.42%2C74.56%20L97.78%2C91.26%20L78.50%2C91.26%20L68.86%2C74.56%20L78.50%2C57.86%20L97.78%2C57.86%20Z%22%20fill%3D%22%234a90d9%22%20opacity%3D%220.53%22%2F%3E%3C%2Fg%3E%3Cpath%20d%3D%22M105.28%2C56.00%20L80.64%2C98.68%20L31.36%2C98.68%20L6.72%2C56.00%20L31.36%2C13.32%20L80.64%2C13.32%20Z%22%20fill%3D%22none%22%20stroke%3D%22%234a90d9%22%20stroke-width%3D%224.2%22%2F%3E%3C%2Fsvg%3E">
+<html><head><meta charset="utf-8"><title>ncvista</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20640%20640%22%20width%3D%22640%22%20height%3D%22640%22%3E%3Crect%20width%3D%22640%22%20height%3D%22640%22%20rx%3D%22120%22%20fill%3D%22%230f1b2d%22%2F%3E%3Cg%3E%3Crect%20x%3D%2264%22%20y%3D%2264%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28120%2C200%2C170%29%22%2F%3E%3Crect%20x%3D%22128%22%20y%3D%2264%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28154%2C204%2C148%29%22%2F%3E%3Crect%20x%3D%22192%22%20y%3D%2264%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28168%2C206%2C139%29%22%2F%3E%3Crect%20x%3D%22256%22%20y%3D%2264%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28166%2C206%2C140%29%22%2F%3E%3Crect%20x%3D%22320%22%20y%3D%2264%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28160%2C205%2C145%29%22%2F%3E%3Crect%20x%3D%22384%22%20y%3D%2264%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28132%2C201%2C163%29%22%2F%3E%3Crect%20x%3D%22448%22%20y%3D%2264%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2897%2C182%2C179%29%22%2F%3E%3Crect%20x%3D%22512%22%20y%3D%2264%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2876%2C166%2C187%29%22%2F%3E%3Crect%20x%3D%2264%22%20y%3D%22128%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28134%2C202%2C161%29%22%2F%3E%3Crect%20x%3D%22128%22%20y%3D%22128%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28159%2C205%2C145%29%22%2F%3E%3Crect%20x%3D%22192%22%20y%3D%22128%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28169%2C206%2C139%29%22%2F%3E%3Crect%20x%3D%22256%22%20y%3D%22128%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28193%2C209%2C123%29%22%2F%3E%3Crect%20x%3D%22320%22%20y%3D%22128%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28245%2C213%2C89%29%22%2F%3E%3Crect%20x%3D%22384%22%20y%3D%22128%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28244%2C206%2C86%29%22%2F%3E%3Crect%20x%3D%22448%22%20y%3D%22128%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28168%2C206%2C139%29%22%2F%3E%3Crect%20x%3D%22512%22%20y%3D%22128%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2897%2C182%2C179%29%22%2F%3E%3Crect%20x%3D%2264%22%20y%3D%22192%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28138%2C202%2C159%29%22%2F%3E%3Crect%20x%3D%22128%22%20y%3D%22192%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28146%2C203%2C154%29%22%2F%3E%3Crect%20x%3D%22192%22%20y%3D%22192%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28150%2C204%2C151%29%22%2F%3E%3Crect%20x%3D%22256%22%20y%3D%22192%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28201%2C210%2C118%29%22%2F%3E%3Crect%20x%3D%22320%22%20y%3D%22192%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28242%2C161%2C65%29%22%2F%3E%3Crect%20x%3D%22384%22%20y%3D%22192%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28235%2C121%2C49%29%22%2F%3E%3Crect%20x%3D%22448%22%20y%3D%22192%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28245%2C210%2C88%29%22%2F%3E%3Crect%20x%3D%22512%22%20y%3D%22192%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28118%2C199%2C171%29%22%2F%3E%3Crect%20x%3D%2264%22%20y%3D%22256%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28119%2C199%2C170%29%22%2F%3E%3Crect%20x%3D%22128%22%20y%3D%22256%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28106%2C189%2C175%29%22%2F%3E%3Crect%20x%3D%22192%22%20y%3D%22256%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2898%2C183%2C178%29%22%2F%3E%3Crect%20x%3D%22256%22%20y%3D%22256%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28126%2C201%2C166%29%22%2F%3E%3Crect%20x%3D%22320%22%20y%3D%22256%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28240%2C214%2C93%29%22%2F%3E%3Crect%20x%3D%22384%22%20y%3D%22256%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28243%2C176%2C72%29%22%2F%3E%3Crect%20x%3D%22448%22%20y%3D%22256%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28214%2C211%2C110%29%22%2F%3E%3Crect%20x%3D%22512%22%20y%3D%22256%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28117%2C198%2C171%29%22%2F%3E%3Crect%20x%3D%2264%22%20y%3D%22320%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2896%2C182%2C179%29%22%2F%3E%3Crect%20x%3D%22128%22%20y%3D%22320%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2859%2C153%2C193%29%22%2F%3E%3Crect%20x%3D%22192%22%20y%3D%22320%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2840%2C135%2C197%29%22%2F%3E%3Crect%20x%3D%22256%22%20y%3D%22320%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2855%2C149%2C195%29%22%2F%3E%3Crect%20x%3D%22320%22%20y%3D%22320%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2897%2C183%2C178%29%22%2F%3E%3Crect%20x%3D%22384%22%20y%3D%22320%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28126%2C201%2C166%29%22%2F%3E%3Crect%20x%3D%22448%22%20y%3D%22320%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28114%2C196%2C172%29%22%2F%3E%3Crect%20x%3D%22512%22%20y%3D%22320%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28104%2C187%2C176%29%22%2F%3E%3Crect%20x%3D%2264%22%20y%3D%22384%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2878%2C167%2C186%29%22%2F%3E%3Crect%20x%3D%22128%22%20y%3D%22384%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2838%2C118%2C185%29%22%2F%3E%3Crect%20x%3D%22192%22%20y%3D%22384%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2836%2C83%2C160%29%22%2F%3E%3Crect%20x%3D%22256%22%20y%3D%22384%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2837%2C100%2C173%29%22%2F%3E%3Crect%20x%3D%22320%22%20y%3D%22384%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2842%2C140%2C199%29%22%2F%3E%3Crect%20x%3D%22384%22%20y%3D%22384%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2870%2C161%2C189%29%22%2F%3E%3Crect%20x%3D%22448%22%20y%3D%22384%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2884%2C172%2C183%29%22%2F%3E%3Crect%20x%3D%22512%22%20y%3D%22384%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28100%2C184%2C178%29%22%2F%3E%3Crect%20x%3D%2264%22%20y%3D%22448%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2882%2C171%2C184%29%22%2F%3E%3Crect%20x%3D%22128%22%20y%3D%22448%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2839%2C122%2C188%29%22%2F%3E%3Crect%20x%3D%22192%22%20y%3D%22448%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2836%2C86%2C162%29%22%2F%3E%3Crect%20x%3D%22256%22%20y%3D%22448%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2837%2C97%2C170%29%22%2F%3E%3Crect%20x%3D%22320%22%20y%3D%22448%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2839%2C130%2C194%29%22%2F%3E%3Crect%20x%3D%22384%22%20y%3D%22448%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2859%2C153%2C193%29%22%2F%3E%3Crect%20x%3D%22448%22%20y%3D%22448%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2882%2C170%2C184%29%22%2F%3E%3Crect%20x%3D%22512%22%20y%3D%22448%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28105%2C189%2C175%29%22%2F%3E%3Crect%20x%3D%2264%22%20y%3D%22512%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28102%2C186%2C177%29%22%2F%3E%3Crect%20x%3D%22128%22%20y%3D%22512%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2859%2C153%2C193%29%22%2F%3E%3Crect%20x%3D%22192%22%20y%3D%22512%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2839%2C126%2C191%29%22%2F%3E%3Crect%20x%3D%22256%22%20y%3D%22512%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2839%2C125%2C191%29%22%2F%3E%3Crect%20x%3D%22320%22%20y%3D%22512%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2845%2C142%2C198%29%22%2F%3E%3Crect%20x%3D%22384%22%20y%3D%22512%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2866%2C158%2C190%29%22%2F%3E%3Crect%20x%3D%22448%22%20y%3D%22512%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%2890%2C177%2C181%29%22%2F%3E%3Crect%20x%3D%22512%22%20y%3D%22512%22%20width%3D%2264%22%20height%3D%2264%22%20fill%3D%22rgb%28114%2C196%2C172%29%22%2F%3E%3Cg%20fill%3D%22none%22%20stroke%3D%22%23fff%22%20stroke-opacity%3D%22.75%22%20stroke-width%3D%227%22%20stroke-linecap%3D%22round%22%3E%3Cpath%20d%3D%22M192.0%2064%20Q232.0%20320.0%20192.0%20576%22%2F%3E%3Cpath%20d%3D%22M320.0%2064%20Q320.0%20320.0%20320.0%20576%22%2F%3E%3Cpath%20d%3D%22M448.0%2064%20Q408.0%20320.0%20448.0%20576%22%2F%3E%3Cpath%20d%3D%22M64%20192.0%20Q320.0%20156.0%20576%20192.0%22%2F%3E%3Cpath%20d%3D%22M64%20320.0%20Q320.0%20320.0%20576%20320.0%22%2F%3E%3Cpath%20d%3D%22M64%20448.0%20Q320.0%20484.0%20576%20448.0%22%2F%3E%3C%2Fg%3E%3C%2Fg%3E%3Crect%20x%3D%2264%22%20y%3D%2264%22%20width%3D%22512%22%20height%3D%22512%22%20fill%3D%22none%22%20stroke%3D%22%23fff%22%20stroke-opacity%3D%22.9%22%20stroke-width%3D%228%22%2F%3E%3C%2Fsvg%3E">
 <style>
 /* --brand is the logo blue, for light backgrounds. --accent is the same
    blue lifted for this dark one: the brand blue itself has a contrast
@@ -2738,9 +2742,8 @@ body{margin:0;font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-ser
 #side{width:250px;flex:none;background:var(--panel);border-right:1px solid var(--line);
       display:flex;flex-direction:column;overflow:hidden}
 #side h1{font-size:13px;font-weight:500;margin:0;padding:12px 14px;border-bottom:1px solid var(--line)}
-/* The wordmark is generated: docs/logo/make_logo.py writes it, and it is
-   inlined here so the page stays one self-contained file with no extra
-   request -- which is also what lets the static demo serve it. */
+/* The wordmark is assets/logo.svg plus the name as text, inlined here so the page stays one self-contained file with no extra
+   request. */
 #side h1 .logo{display:block;height:22px;width:auto;margin-bottom:9px}
 #side h1 small{display:block;color:var(--dim);font-weight:400;margin-top:2px}
 .sec{padding:10px 14px;border-bottom:1px solid var(--line);flex:none}
@@ -2939,7 +2942,7 @@ button.on{background:var(--accent);color:var(--on-accent);border-color:var(--acc
 .animrow-play:hover,.animrow-clear:hover{color:var(--accent)}
 </style></head><body>
 <div id="side">
-  <h1><svg class="logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 528 180" width="528" role="img" aria-label="gmpas"><clipPath id="m669052"><path d="M118.00,90.00 L92.00,135.03 L40.00,135.03 L14.00,90.00 L40.00,44.97 L92.00,44.97 Z"/></clipPath><g clip-path="url(#m669052)"><path d="M52.43,70.42 L42.26,88.04 L21.91,88.04 L11.74,70.42 L21.91,52.80 L42.26,52.80 Z" fill="#4a90d9" opacity="0.53"/><path d="M52.43,109.58 L42.26,127.20 L21.91,127.20 L11.74,109.58 L21.91,91.96 L42.26,91.96 Z" fill="#4a90d9" opacity="0.53"/><path d="M86.35,50.84 L76.17,68.46 L55.83,68.46 L45.65,50.84 L55.83,33.22 L76.17,33.22 Z" fill="#4a90d9" opacity="0.53"/><path d="M86.35,90.00 L76.17,107.62 L55.83,107.62 L45.65,90.00 L55.83,72.38 L76.17,72.38 Z" fill="#4a90d9" opacity="1.00"/><path d="M86.35,129.16 L76.17,146.78 L55.83,146.78 L45.65,129.16 L55.83,111.54 L76.17,111.54 Z" fill="#4a90d9" opacity="0.53"/><path d="M120.26,70.42 L110.09,88.04 L89.74,88.04 L79.57,70.42 L89.74,52.80 L110.09,52.80 Z" fill="#4a90d9" opacity="0.53"/><path d="M120.26,109.58 L110.09,127.20 L89.74,127.20 L79.57,109.58 L89.74,91.96 L110.09,91.96 Z" fill="#4a90d9" opacity="0.53"/></g><path d="M118.00,90.00 L92.00,135.03 L40.00,135.03 L14.00,90.00 L40.00,44.97 L92.00,44.97 Z" fill="none" stroke="#4a90d9" stroke-width="4.4"/><g transform="translate(144.0,126.0)"><path d="M45.6,-9.3 Q42.0,-4.5 37.6,-2.2 Q33.3,-0.0 27.6,-0.0 Q17.6,-0.0 11.0,-7.9 Q4.5,-15.8 4.5,-28.0 Q4.5,-40.2 11.0,-48.1 Q17.6,-55.9 27.6,-55.9 Q33.3,-55.9 37.6,-53.7 Q42.0,-51.4 45.6,-46.6 L45.6,-54.7 L63.2,-54.7 L63.2,-5.5 Q63.2,7.7 54.9,14.6 Q46.5,21.6 30.7,21.6 Q25.6,21.6 20.8,20.8 Q16.0,20.0 11.2,18.4 L11.2,4.8 Q15.8,7.4 20.2,8.7 Q24.6,10.0 29.0,10.0 Q37.6,10.0 41.6,6.2 Q45.6,2.5 45.6,-5.5 L45.6,-9.3 Z M34.1,-43.3 Q28.7,-43.3 25.6,-39.3 Q22.6,-35.3 22.6,-28.0 Q22.6,-20.5 25.5,-16.6 Q28.5,-12.7 34.1,-12.7 Q39.5,-12.7 42.6,-16.7 Q45.6,-20.7 45.6,-28.0 Q45.6,-35.3 42.6,-39.3 Q39.5,-43.3 34.1,-43.3 Z M130.7,-45.6 Q134.0,-50.7 138.5,-53.3 Q143.1,-56.0 148.6,-56.0 Q158.0,-56.0 162.9,-50.2 Q167.9,-44.4 167.9,-33.3 L167.9,-0.0 L150.3,-0.0 L150.3,-28.5 Q150.3,-29.2 150.4,-29.8 Q150.4,-30.5 150.4,-31.8 Q150.4,-37.6 148.7,-40.2 Q147.0,-42.8 143.2,-42.8 Q138.2,-42.8 135.5,-38.7 Q132.8,-34.6 132.7,-26.9 L132.7,-0.0 L115.1,-0.0 L115.1,-28.5 Q115.1,-37.6 113.5,-40.2 Q112.0,-42.8 108.0,-42.8 Q102.9,-42.8 100.2,-38.7 Q97.5,-34.6 97.5,-26.9 L97.5,-0.0 L79.9,-0.0 L79.9,-54.7 L97.5,-54.7 L97.5,-46.7 Q100.7,-51.3 104.9,-53.7 Q109.0,-56.0 114.1,-56.0 Q119.7,-56.0 124.1,-53.3 Q128.4,-50.5 130.7,-45.6 Z M201.7,-7.9 L201.7,20.8 L184.2,20.8 L184.2,-54.7 L201.7,-54.7 L201.7,-46.7 Q205.3,-51.5 209.7,-53.7 Q214.1,-56.0 219.8,-56.0 Q229.9,-56.0 236.4,-48.0 Q242.9,-39.9 242.9,-27.3 Q242.9,-14.7 236.4,-6.6 Q229.9,1.4 219.8,1.4 Q214.1,1.4 209.7,-0.8 Q205.3,-3.1 201.7,-7.9 Z M213.3,-43.3 Q207.7,-43.3 204.7,-39.2 Q201.7,-35.1 201.7,-27.3 Q201.7,-19.5 204.7,-15.4 Q207.7,-11.3 213.3,-11.3 Q218.9,-11.3 221.8,-15.4 Q224.8,-19.5 224.8,-27.3 Q224.8,-35.1 221.8,-39.2 Q218.9,-43.3 213.3,-43.3 Z M280.3,-24.6 Q274.8,-24.6 272.0,-22.8 Q269.3,-20.9 269.3,-17.3 Q269.3,-14.0 271.5,-12.1 Q273.7,-10.2 277.7,-10.2 Q282.6,-10.2 286.0,-13.7 Q289.4,-17.3 289.4,-22.6 L289.4,-24.6 L280.3,-24.6 Z M307.0,-31.2 L307.0,-0.0 L289.4,-0.0 L289.4,-8.1 Q285.8,-3.1 281.4,-0.8 Q277.0,1.4 270.8,1.4 Q262.2,1.4 257.0,-3.5 Q251.7,-8.5 251.7,-16.4 Q251.7,-26.0 258.3,-30.5 Q264.9,-35.0 279.0,-35.0 L289.4,-35.0 L289.4,-36.4 Q289.4,-40.5 286.1,-42.5 Q282.8,-44.4 275.9,-44.4 Q270.3,-44.4 265.4,-43.3 Q260.6,-42.1 256.4,-39.9 L256.4,-53.2 Q262.1,-54.6 267.7,-55.3 Q273.4,-56.0 279.0,-56.0 Q293.8,-56.0 300.4,-50.2 Q307.0,-44.3 307.0,-31.2 Z M366.0,-53.0 L366.0,-39.7 Q360.4,-42.0 355.1,-43.2 Q349.9,-44.4 345.3,-44.4 Q340.3,-44.4 337.9,-43.1 Q335.5,-41.9 335.5,-39.3 Q335.5,-37.2 337.3,-36.1 Q339.1,-35.0 343.8,-34.4 L346.9,-34.0 Q360.4,-32.3 365.0,-28.4 Q369.6,-24.5 369.6,-16.1 Q369.6,-7.4 363.2,-3.0 Q356.7,1.4 344.0,1.4 Q338.5,1.4 332.7,0.6 Q327.0,-0.3 320.8,-2.0 L320.8,-15.3 Q326.1,-12.8 331.6,-11.5 Q337.1,-10.2 342.7,-10.2 Q347.9,-10.2 350.4,-11.6 Q353.0,-13.0 353.0,-15.8 Q353.0,-18.2 351.2,-19.3 Q349.5,-20.5 344.1,-21.1 L341.1,-21.5 Q329.4,-23.0 324.7,-26.9 Q320.0,-30.9 320.0,-38.9 Q320.0,-47.6 326.0,-51.8 Q331.9,-56.0 344.2,-56.0 Q349.1,-56.0 354.4,-55.3 Q359.7,-54.5 366.0,-53.0 Z" fill="#e6e8ec"/></g></svg><span id="title">loading…</span><small id="sub"></small></h1>
+  <h1><svg class="logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2260 640" width="2260" role="img" aria-label="ncvista"><rect width="640" height="640" rx="120" fill="#0f1b2d"/><g><rect x="64" y="64" width="64" height="64" fill="rgb(120,200,170)"/><rect x="128" y="64" width="64" height="64" fill="rgb(154,204,148)"/><rect x="192" y="64" width="64" height="64" fill="rgb(168,206,139)"/><rect x="256" y="64" width="64" height="64" fill="rgb(166,206,140)"/><rect x="320" y="64" width="64" height="64" fill="rgb(160,205,145)"/><rect x="384" y="64" width="64" height="64" fill="rgb(132,201,163)"/><rect x="448" y="64" width="64" height="64" fill="rgb(97,182,179)"/><rect x="512" y="64" width="64" height="64" fill="rgb(76,166,187)"/><rect x="64" y="128" width="64" height="64" fill="rgb(134,202,161)"/><rect x="128" y="128" width="64" height="64" fill="rgb(159,205,145)"/><rect x="192" y="128" width="64" height="64" fill="rgb(169,206,139)"/><rect x="256" y="128" width="64" height="64" fill="rgb(193,209,123)"/><rect x="320" y="128" width="64" height="64" fill="rgb(245,213,89)"/><rect x="384" y="128" width="64" height="64" fill="rgb(244,206,86)"/><rect x="448" y="128" width="64" height="64" fill="rgb(168,206,139)"/><rect x="512" y="128" width="64" height="64" fill="rgb(97,182,179)"/><rect x="64" y="192" width="64" height="64" fill="rgb(138,202,159)"/><rect x="128" y="192" width="64" height="64" fill="rgb(146,203,154)"/><rect x="192" y="192" width="64" height="64" fill="rgb(150,204,151)"/><rect x="256" y="192" width="64" height="64" fill="rgb(201,210,118)"/><rect x="320" y="192" width="64" height="64" fill="rgb(242,161,65)"/><rect x="384" y="192" width="64" height="64" fill="rgb(235,121,49)"/><rect x="448" y="192" width="64" height="64" fill="rgb(245,210,88)"/><rect x="512" y="192" width="64" height="64" fill="rgb(118,199,171)"/><rect x="64" y="256" width="64" height="64" fill="rgb(119,199,170)"/><rect x="128" y="256" width="64" height="64" fill="rgb(106,189,175)"/><rect x="192" y="256" width="64" height="64" fill="rgb(98,183,178)"/><rect x="256" y="256" width="64" height="64" fill="rgb(126,201,166)"/><rect x="320" y="256" width="64" height="64" fill="rgb(240,214,93)"/><rect x="384" y="256" width="64" height="64" fill="rgb(243,176,72)"/><rect x="448" y="256" width="64" height="64" fill="rgb(214,211,110)"/><rect x="512" y="256" width="64" height="64" fill="rgb(117,198,171)"/><rect x="64" y="320" width="64" height="64" fill="rgb(96,182,179)"/><rect x="128" y="320" width="64" height="64" fill="rgb(59,153,193)"/><rect x="192" y="320" width="64" height="64" fill="rgb(40,135,197)"/><rect x="256" y="320" width="64" height="64" fill="rgb(55,149,195)"/><rect x="320" y="320" width="64" height="64" fill="rgb(97,183,178)"/><rect x="384" y="320" width="64" height="64" fill="rgb(126,201,166)"/><rect x="448" y="320" width="64" height="64" fill="rgb(114,196,172)"/><rect x="512" y="320" width="64" height="64" fill="rgb(104,187,176)"/><rect x="64" y="384" width="64" height="64" fill="rgb(78,167,186)"/><rect x="128" y="384" width="64" height="64" fill="rgb(38,118,185)"/><rect x="192" y="384" width="64" height="64" fill="rgb(36,83,160)"/><rect x="256" y="384" width="64" height="64" fill="rgb(37,100,173)"/><rect x="320" y="384" width="64" height="64" fill="rgb(42,140,199)"/><rect x="384" y="384" width="64" height="64" fill="rgb(70,161,189)"/><rect x="448" y="384" width="64" height="64" fill="rgb(84,172,183)"/><rect x="512" y="384" width="64" height="64" fill="rgb(100,184,178)"/><rect x="64" y="448" width="64" height="64" fill="rgb(82,171,184)"/><rect x="128" y="448" width="64" height="64" fill="rgb(39,122,188)"/><rect x="192" y="448" width="64" height="64" fill="rgb(36,86,162)"/><rect x="256" y="448" width="64" height="64" fill="rgb(37,97,170)"/><rect x="320" y="448" width="64" height="64" fill="rgb(39,130,194)"/><rect x="384" y="448" width="64" height="64" fill="rgb(59,153,193)"/><rect x="448" y="448" width="64" height="64" fill="rgb(82,170,184)"/><rect x="512" y="448" width="64" height="64" fill="rgb(105,189,175)"/><rect x="64" y="512" width="64" height="64" fill="rgb(102,186,177)"/><rect x="128" y="512" width="64" height="64" fill="rgb(59,153,193)"/><rect x="192" y="512" width="64" height="64" fill="rgb(39,126,191)"/><rect x="256" y="512" width="64" height="64" fill="rgb(39,125,191)"/><rect x="320" y="512" width="64" height="64" fill="rgb(45,142,198)"/><rect x="384" y="512" width="64" height="64" fill="rgb(66,158,190)"/><rect x="448" y="512" width="64" height="64" fill="rgb(90,177,181)"/><rect x="512" y="512" width="64" height="64" fill="rgb(114,196,172)"/><g fill="none" stroke="#fff" stroke-opacity=".75" stroke-width="7" stroke-linecap="round"><path d="M192.0 64 Q232.0 320.0 192.0 576"/><path d="M320.0 64 Q320.0 320.0 320.0 576"/><path d="M448.0 64 Q408.0 320.0 448.0 576"/><path d="M64 192.0 Q320.0 156.0 576 192.0"/><path d="M64 320.0 Q320.0 320.0 576 320.0"/><path d="M64 448.0 Q320.0 484.0 576 448.0"/></g></g><rect x="64" y="64" width="512" height="512" fill="none" stroke="#fff" stroke-opacity=".9" stroke-width="8"/><text x="740" y="450" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="380" font-weight="700" fill="#e6e8ec" textLength="1480" lengthAdjust="spacingAndGlyphs">ncvista</text></svg><span id="title">loading…</span><small id="sub"></small></h1>
   <div class="sec"><label style="margin:0"><input type="checkbox" id="showstatic"
     style="width:auto;vertical-align:-1px"> show mesh &amp; static arrays</label></div>
   <div id="vars"></div>
@@ -3189,7 +3192,7 @@ const ZMAX=800;                               // slider units, 100 per doubling
 function plain(t){
   let s=String(t==null ? "" : t);
   if(/Failed to fetch|NetworkError|Load failed/.test(s))
-    return "no answer from the gmpas server \u2014 has it stopped?";
+    return "no answer from the ncvista server \u2014 has it stopped?";
   s=s.replace(/^(TypeError|[A-Za-z]*Error): /, "");
   const q=s.match(/^(["'])(.*)\\1$/s);
   return q ? q[2] : s;
@@ -3317,7 +3320,7 @@ async function boot(){
 // A section of the right panel folds to its heading on a click, and stays
 // folded on the next visit. Only what is drawn changes: a folded section's
 // controls keep their values and still apply.
-const FOLD_KEY="gmpas.fold";
+const FOLD_KEY="ncvista.fold";
 function foldBoot(){
   let shut=[];
   try{ shut=JSON.parse(localStorage.getItem(FOLD_KEY)||"[]")||[]; }catch(e){}
@@ -3547,7 +3550,7 @@ $("#scriptBox").addEventListener("keydown", e=>{
 // Which dimension is x, y, time and level. Shown when the server could not
 // work it out, when it had to guess, and on demand -- the guess that draws a
 // plausible wrong map is more dangerous than the file that refuses to open.
-const dimsKey = () => "gmpas.dims."+M.file;
+const dimsKey = () => "ncvista.dims."+M.file;
 let DIMS = {};
 async function dimsBoot(){
   const s = M.setup;
@@ -3967,7 +3970,7 @@ function colorbarSpec(spec, fmt){
 // reverse and power scale. Saved per file; sent as one JSON parameter the
 // server checks against the same table layers use.
 let COL={};
-function colourKey(){ return "gmpas.colour."+M.file; }
+function colourKey(){ return "ncvista.colour."+M.file; }
 function colourParam(){
   if(!M || !M.colour_options) return "";
   return Object.keys(COL).length ? JSON.stringify(COL) : "";
@@ -4022,7 +4025,7 @@ async function reduceReady(ctrl){
     const gb=d.bytes/2**30;
     if(!confirm(`${cur.name} reads ${d.steps.toLocaleString("en")} steps, about `+
         `${gb>=10 ? gb.toFixed(0) : gb.toFixed(1)} GB, from the files. `+
-        `That can take minutes on the machine running gmpas.\n\nRead them?`)){
+        `That can take minutes on the machine running ncvista.\n\nRead them?`)){
       reduceKey=null;
       say("not read: pick fewer steps, or ask again and confirm"); return false; }
     REDUCE_YES[key]=true;
@@ -4140,7 +4143,7 @@ $("#kind").onchange = ()=>{
 // localStorage, and editable as JSON to copy a composite between files.
 let LY=null, lySel=0, lyTimer=null, lyDragFrom=null;
 function lyS(){ return M.layer_schema; }
-function lyKey(){ return "gmpas.layers."+M.file; }
+function lyKey(){ return "ncvista.layers."+M.file; }
 function lySpatial(){ return M.variables.filter(v=>v.spatial).map(v=>v.name); }
 function lyGuess(names, re, fallback){ return names.find(n=>re.test(n)) || fallback; }
 function lyNew(kind){
@@ -4332,7 +4335,7 @@ $("#lyJsonApply").onclick=()=>{
 // server (layers.bind), which keeps each variable this file has, matches the
 // rest case-insensitively, and names whatever is still missing -- the page
 // then asks for each of those instead of drawing a stack with a hole in it.
-const PZ_KEY="gmpas.layer-presets";
+const PZ_KEY="ncvista.layer-presets";
 function pzLoad(){
   try{ const p=JSON.parse(localStorage.getItem(PZ_KEY)||"{}");
        return (p && typeof p==="object" && !Array.isArray(p)) ? p : {}; }
@@ -4405,7 +4408,7 @@ $("#lyPresetExport").onclick=()=>{
   const blob=new Blob([JSON.stringify({gmpas_layer_presets:1, presets:pzLoad()}, null, 1)],
                       {type:"application/json"});
   const a=document.createElement("a"); a.href=URL.createObjectURL(blob);
-  a.download="gmpas-layer-presets.json"; a.click();
+  a.download="ncvista-layer-presets.json"; a.click();
   setTimeout(()=>URL.revokeObjectURL(a.href), 1000);
 };
 $("#lyPresetImport").onclick=()=>$("#lyPresetFile").click();
@@ -4830,7 +4833,7 @@ function gifAllowed(){
   const held=M.steps*Math.round(M.nx*OUTSET)*Math.round(M.ny*OUTSET);
   return held<=GIF_WARN_BYTES || confirm(
     `This animation has ${M.steps.toLocaleString("en")} frames. Building it holds `+
-    `about ${(held/2**30).toFixed(1)} GB in memory on the machine running gmpas, `+
+    `about ${(held/2**30).toFixed(1)} GB in memory on the machine running ncvista, `+
     `and a memory-limited node may kill it.\\n\\nBuild it anyway?`);
 }
 
@@ -4874,7 +4877,7 @@ async function exportAs(kind, label){
     const name=(r.headers.get("Content-Disposition")||"").match(/filename="(.+?)"/);
     const a=document.createElement("a");
     a.href=URL.createObjectURL(blob);
-    a.download=name?name[1]:`gmpas.${kind}`;
+    a.download=name?name[1]:`ncvista.${kind}`;
     a.click(); setTimeout(()=>URL.revokeObjectURL(a.href), 10000);
     $("#exphint").textContent=`${a.download} \u00b7 ${(blob.size/1048576).toFixed(1)} MB `+
                               `\u00b7 ${((performance.now()-t0)/1000).toFixed(1)}s`;

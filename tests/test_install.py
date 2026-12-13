@@ -44,3 +44,33 @@ def test_a_compute_node_is_told_how_to_tunnel():
     said = "\n".join(reach_lines("0.0.0.0", 8766, "tok"))
     assert "ssh -N -L 8766" in said and "?token=tok" in said
 
+
+
+def test_with_no_internet_a_plot_is_drawn_without_coastlines(tmp_path, monkeypatch, capsys):
+    """An offline node: the layer cannot be fetched, so the figure is drawn
+    without it and that is said once -- never a failed plot or a long hang."""
+    from ncvista import cli
+    from ncvista._base import naturalearth
+
+    monkeypatch.setattr(naturalearth, "on_disk", lambda *a: False)
+    monkeypatch.setattr(naturalearth, "_fetch", lambda *a: "offline")
+    monkeypatch.setattr(naturalearth, "_failed", {})
+    monkeypatch.setattr(naturalearth, "_warned", False)
+    assert naturalearth.pick("physical", "coastline", "10m") is None
+    nc = era5_like(tmp_path / "era5.nc")
+    out = tmp_path / "t.png"
+    assert cli.main(["plot", str(nc), "t", "-o", str(out)]) == 0
+    assert out.read_bytes()[:4] == b"\x89PNG"
+    said = capsys.readouterr().err
+    assert said.count("not available here (offline)") == 1
+
+
+def test_info_fails_on_a_file_it_cannot_read_as_a_grid(tmp_path):
+    import numpy as np
+    import xarray as xr
+
+    from ncvista import cli
+
+    path = tmp_path / "station.nc"
+    xr.Dataset({"temp": (("time",), np.arange(3.0))}).to_netcdf(path)
+    assert cli.main(["info", str(path)]) == 1

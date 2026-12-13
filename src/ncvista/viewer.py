@@ -1,14 +1,14 @@
 """Plain, self-describing netCDF files on one regular lat/lon grid.
 
-`gmpas view --generic` is for output that already lives on a regular
+`vista` is for output that already lives on a regular
 lat/lon grid -- reanalysis, satellite products, anything CF-conventional --
-as opposed to `gmpas view`'s MPAS path, which samples an *unstructured*
+as opposed to gmpas's MPAS path, which samples an *unstructured*
 mesh onto pixels via a KD-tree (`viewer.ViewIndex`, ~200 ms per view box).
 
 A regular grid needs none of that: every pixel's value is one index lookup
 per axis, so a frame is a subset read plus a gather.
 
-Like `gmpas view`, it takes a file, a list, a glob or a directory, and
+Like `gmpas view`, `vista` takes a file, a list, a glob or a directory, and
 presents them as one time axis (`series.expand` decides the order). And
 beside the fast map it draws what `xarray.DataArray.plot` would -- a line,
 a filled contour, a histogram -- with real axes, for the variables and the
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import io
 import math
+import re
 import sys
 import threading
 import time as _time
@@ -183,7 +184,7 @@ REDUCED_KEPT = 8
 #: how many steps a point series draws before it has read them all
 SERIES_PREVIEW = 100
 
-#: the fast map's colour options and their checking live in `gmpas.colour`,
+#: the fast map's colour options and their checking live in `ncvista._base.colour`,
 #: the one place both viewers get their colours from; these names stay because
 #: the page handler duck-types on `clean_colour` and callers import them
 COLOUR_OPTIONS = _colour.OPTIONS
@@ -313,6 +314,28 @@ def _nearest_along(coords: np.ndarray, targets: np.ndarray, cyclic: bool):
     return near, inside
 
 
+def _rotated_grid(ds, lat_name: str, lon_name: str) -> str:
+    """What makes these axes rotated or projected coordinates, or "" when they
+    are geographic. Read from the CF attributes: the axes' standard names, and
+    the grid_mapping a field on them names."""
+    names = {str(ds[n].attrs.get("standard_name", "")) for n in (lat_name, lon_name)
+             if n in ds.variables}
+    if names & {"grid_latitude", "grid_longitude"}:
+        return "rotated-pole coordinates (standard_name grid_latitude/grid_longitude)"
+    if names & {"projection_x_coordinate", "projection_y_coordinate"}:
+        return "projected coordinates (standard_name projection_x/y_coordinate)"
+    for da in ds.data_vars.values():
+        mapping = da.attrs.get("grid_mapping")
+        if not mapping or mapping not in ds.variables:
+            continue
+        if {lat_name, lon_name} <= set(map(str, da.dims)) or \
+                {ds[lat_name].dims[0], ds[lon_name].dims[0]} <= set(map(str, da.dims)):
+            kind = str(ds[mapping].attrs.get("grid_mapping_name", ""))
+            if kind and kind != "latitude_longitude":
+                return f"coordinates of a {kind} grid (grid_mapping {mapping!r})"
+    return ""
+
+
 def _padded(coords: np.ndarray, lo: float, hi: float) -> np.ndarray:
     """Indices of `coords` inside [lo, hi], widened by one cell on each side.
 
@@ -355,7 +378,7 @@ def _overlap_note(files, labels_of) -> str:
     lines += [b for b in back if b.split()[0] not in shown]
     if not lines:
         return ""
-    return ("gmpas: these files repeat each other's times, so the time axis holds "
+    return ("ncvista: these files repeat each other's times, so the time axis holds "
             "every date more than once:\n" + "\n".join(lines) +
             "\n  nothing is merged or dropped: open only the files of one series, "
             "e.g. a glob of one variable's files")
@@ -380,7 +403,7 @@ class GenericViewer:
         is deliberate: the page can then come up and ask, where before the
         process exited on the command line and the user was left guessing at
         a file they could not see. `strict=True` restores the old behaviour
-        for callers with nobody to ask -- `gmpas plot`, the library, tests.
+        for callers with nobody to ask -- `vista plot`, the library, tests.
         """
         import xarray as xr  # noqa: F401  (the dependency, stated where it is used)
 
@@ -410,9 +433,9 @@ class GenericViewer:
         #: fields reduced over time, whole grids, by (term, level, steps in the run)
         self._reduced_fields: OrderedDict = OrderedDict()
         # Hovmöller results and the jobs reading them; see hovmoller_progress
-        self._hov_jobs = _jobs.Jobs(name="gmpas-hovmoller")
+        self._hov_jobs = _jobs.Jobs(name="ncvista-hovmoller")
         # big reductions over time, run once they are confirmed (reduce_progress)
-        self._reduce_jobs = _jobs.Jobs(name="gmpas-reduce")
+        self._reduce_jobs = _jobs.Jobs(name="ncvista-reduce")
 
         try:
             self._build_grid()
@@ -519,6 +542,21 @@ class GenericViewer:
         # coordinate" leaves the user no way to tell which one was files[0].
         where = f" in {self.path.name}"
         chosen = mapping or {}
+        if not chosen:
+            # say what the file is, rather than that it has no latitude
+            grid = {str(v.attrs.get("standard_name", "")): str(n)
+                    for n, v in self.ds.variables.items()}
+            if "grid_latitude" in grid and "grid_longitude" in grid:
+                try:
+                    _find_axis(self.ds, "lat", where)
+                except ValueError:
+                    raise ValueError(
+                        f"{self.path.name} is on a rotated-pole grid "
+                        f"({grid['grid_latitude']!r}, {grid['grid_longitude']!r}): its "
+                        f"coordinates are not geographic latitude and longitude, so "
+                        f"it cannot be drawn on a map yet. Regrid it to a regular "
+                        f"lat/lon grid first (for example `cdo remapbil,r360x180 in.nc "
+                        f"out.nc`).") from None
         if chosen.get("y"):
             self.lat_name, self.lat_dim = _named_axis(self.ds, chosen["y"], "lat", where)
         else:
@@ -527,6 +565,14 @@ class GenericViewer:
             self.lon_name, self.lon_dim = _named_axis(self.ds, chosen["x"], "lon", where)
         else:
             self.lon_name, self.lon_dim = _find_axis(self.ds, "lon", where)
+        rotated = _rotated_grid(self.ds, self.lat_name, self.lon_name)
+        if rotated:
+            raise ValueError(
+                f"{self.lat_name!r} and {self.lon_name!r}{where} are {rotated}, not "
+                f"geographic latitude and longitude: on a map they would be drawn in "
+                f"the wrong place. Regrid the file to a regular lat/lon grid first "
+                f"(for example `cdo remapbil,r360x180 in.nc out.nc`)."
+            )
         if self.lat_dim == self.lon_dim:
             raise ValueError(
                 f"{self.lat_name!r} and {self.lon_name!r} share the dimension "
@@ -645,7 +691,7 @@ class GenericViewer:
                 problems.append(f"  {self.files.pop(0).name}: {exc}")
                 continue
             if problems:
-                print(f"gmpas: skipped {len(problems)} unreadable file(s):\n"
+                print(f"ncvista: skipped {len(problems)} unreadable file(s):\n"
                       + "\n".join(problems), file=sys.stderr)
             return ds
         raise OSError("no readable file among those matched:\n" + "\n".join(problems))
@@ -808,7 +854,7 @@ class GenericViewer:
             except Exception as exc:
                 dropped.append(f"  {path.name}: {exc}")
         if dropped:
-            print(f"gmpas: left {len(dropped)} file(s) out of the time axis:\n"
+            print(f"ncvista: left {len(dropped)} file(s) out of the time axis:\n"
                   + "\n".join(dropped), file=sys.stderr)
             keep = set(counts)
             self.files = [f for f in self.files if f in keep]
@@ -942,6 +988,48 @@ class GenericViewer:
         rest = [str(d) for d in da.dims
                 if d not in (self.lat_dim, self.lon_dim, self.time_name)]
         return sorted(rest, key=lambda d: d not in self._vertical)
+
+    def _check_level(self, var: str, level: int) -> None:
+        """Refuse a level that the field asked for does not have. An
+        expression has the levels of its deepest field: `t - t2m` at level 3
+        is t's level 3 against t2m, which has none and is read as it is."""
+        names = [var] if var in self.ds.data_vars else \
+            [n for n in re.findall(r"[A-Za-z_]\w*", var) if n in self.ds.data_vars]
+        most = 1
+        for name in names:
+            stack = self._stack_dims(self.ds[name])
+            if stack:
+                most = max(most, int(self.ds[name].sizes[stack[0]]))
+        if not -most <= int(level) < most:
+            have = "has no levels" if most == 1 else f"has levels 0 to {most - 1}"
+            raise ValueError(f"level {level} is outside {var!r}: it {have}")
+
+    def _check_box(self, extent) -> tuple[float, float, float, float]:
+        """`extent` as (west, east, south, north), refused when it is not one
+        or when it holds none of this file's grid -- so an answer about a box
+        is about data in that box."""
+        try:
+            west, east, south, north = (float(v) for v in extent)
+        except (TypeError, ValueError):
+            raise ValueError("extent is four numbers: west, east, south, north") from None
+        if not all(np.isfinite([west, east, south, north])):
+            raise ValueError("extent is four finite numbers: west, east, south, north")
+        if not (west < east and south < north):
+            raise ValueError(f"extent {west:g},{east:g},{south:g},{north:g} is not a box: "
+                             f"it is west, east, south, north, with west < east and "
+                             f"south < north")
+        lon0, lon1, lat0, lat1 = self.home
+        dlat = abs(float(self.lat[1] - self.lat[0])) / 2 if self.lat.size > 1 else 0.0
+        dlon = abs(float(self.lon[1] - self.lon[0])) / 2 if self.lon.size > 1 else 0.0
+        on_lat = south <= lat1 + dlat and north >= lat0 - dlat
+        # a grid that does not wrap is cut in its own longitudes, so the box
+        # is too: -170 on a 0..360 regional grid is not 190
+        on_lon = self.cyclic or (east >= lon0 - dlon and west <= lon1 + dlon)
+        if not (on_lat and on_lon):
+            raise ValueError(f"no data in the box {west:g},{east:g},{south:g},{north:g}: "
+                             f"this file covers longitude {lon0:g} to {lon1:g} and "
+                             f"latitude {lat0:g} to {lat1:g}")
+        return west, east, south, north
 
     def _pick_levels(self, da, level: int):
         """Index the stacking axes away: the slider's by `level`, the rest at 0."""
@@ -1283,14 +1371,17 @@ class GenericViewer:
         """A map frame. With no `colour` options this is `viewer._png`, byte for
         byte; with them, `palettes.encode`, and `meta["colorbar"]` describes
         the bar the page should draw beside it. With `proj`, (name, params)
-        from gmpas.projection, `extent` is in that projection's units."""
+        from `ncvista._base.projection`, `extent` is in that projection's units."""
         nx, ny = nx or self.nx, ny or self.ny
+        if vmin is not None and vmax is not None and vmin > vmax:
+            raise ValueError(f"vmin ({vmin:g}) is above vmax ({vmax:g})")
         if var in self.ds.variables and var not in self._spatial_vars():
             # no colour range for a plain plot; 0..1 is an unused placeholder
             return self.plot(var, time, level, "auto", extent, nx, ny), 0.0, 1.0
         if var not in self.ds.variables:
             # a derive-box expression; one it cannot read says which forms it can
             _derive.parse(var, self._spatial_vars())
+        self._check_level(var, level)
 
         if proj is not None:
             img, on_grid = self._raster_projected(var, time, level, extent, nx, ny, proj)
@@ -1375,6 +1466,7 @@ class GenericViewer:
         return int(rows[0]), int(cols[0])
 
     def probe(self, lon, lat, var, time, level):
+        self._check_level(var, level)
         try:
             i, j = self._point(lon, lat)
         except ValueError:
@@ -1389,11 +1481,23 @@ class GenericViewer:
         """The largest (or smallest) value in `extent`, and where it is."""
         from ._base.viewer import _extreme
 
+        if what not in ("max", "min"):
+            raise ValueError(f"{what!r} is not max or min")
+        self._check_level(var, level)
+        west, east, south, north = extent = self._check_box(extent)
         da = self._cropped(var, time, level, extent).transpose(self.lat_dim, self.lon_dim)
         values = np.asarray(da.values, dtype=np.float64)
         lon, lat = np.meshgrid(np.asarray(da[self.lon_name].values, float),
                                np.asarray(da[self.lat_name].values, float))
-        return _extreme(values, np.isfinite(values), lon, lat, what)
+        # the crop is padded by a cell for drawing; an answer is about the box:
+        # the cells whose centres are in it, else (a box inside one cell) the
+        # cell nearest its middle
+        east_of = np.mod(lon - west, 360.0) if self.cyclic else lon - west
+        inside = (east_of >= 0) & (east_of <= east - west) & (lat >= south) & (lat <= north)
+        if not inside.any():
+            mid = (lon - 0.5 * (west + east)) ** 2 + (lat - 0.5 * (south + north)) ** 2
+            inside = mid == mid.min()
+        return _extreme(values, np.isfinite(values) & inside, lon, lat, what)
 
     def profile_at_point(self, lon, lat, var, time) -> dict:
         """The clicked grid point's column, in the shape the MPAS viewer answers
@@ -2062,7 +2166,12 @@ class GenericViewer:
             shifted = da.assign_coords({self.lon_name: da[self.lon_name] - central})
             getattr(shifted.plot, method)(ax=ax, x=self.lon_name, y=self.lat_name,
                                           transform=src, **opts)
-            ax.coastlines(linewidth=0.6)
+            from ._base import naturalearth
+            from ._base.viewer import coast_scale
+
+            scale = naturalearth.pick("physical", "coastline", coast_scale(box[1] - box[0]))
+            if scale:                    # offline with none on disk: no coast, said once
+                ax.coastlines(resolution=scale, linewidth=0.6)
             gl = ax.gridlines(draw_labels=True, linewidth=0.3, linestyle="--", alpha=0.5)
             gl.top_labels = gl.right_labels = False
             gl.geo_labels = False            # see plot._basemap: the y=inf title bug
@@ -2291,7 +2400,7 @@ class GenericViewer:
         direction; `meta`, a dict, receives where its steps landed in the image
         so the page can mark the current one without asking again. `layers` is
         the composite's stack (JSON text or a dict) when `kind` is "layers";
-        see `gmpas.layers`.
+        see `ncvista._base.layers`.
         """
         width, height = int(np.clip(width, 200, 4000)), int(np.clip(height, 150, 3000))
         return self._render(var, time, level, kind, extent,
@@ -2311,6 +2420,8 @@ class GenericViewer:
         """
         from ._base.style import Style
 
+        if kind == "map":
+            self._check_level(var, level)
         st = Style.preset(style)
         if kind == "map" and var not in self.ds.variables:
             # An expression of map fields has no figure of its own kind: it is
@@ -2423,7 +2534,7 @@ class GenericViewer:
         ds = da.to_dataset()
         ds.attrs.update(source=", ".join(f.name for f in self.files[:20]) +
                         (" ..." if len(self.files) > 20 else ""),
-                        history=f"gmpas --generic {kind} export")
+                        history=f"ncvista {kind} export")
         # writing netCDF4 bytes is HDF5 too, and a Hovmöller job may be reading
         # on another thread: the same process-wide lock every read takes
         with self._lock:

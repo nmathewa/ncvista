@@ -57,3 +57,46 @@ def test_many_files_open_at_once(tmp_path):
     took = time.perf_counter() - t0
     gv.close()
     assert took < 2.0, f"{took:.2f} s"
+
+
+def _layered(opacity):
+    import json
+
+    return json.dumps({"figure": {}, "layers": [
+        {"kind": "pcolormesh", "var": "t", "visible": True, "opacity": opacity,
+         "level": "follow", "options": {}},
+        {"kind": "contour", "var": "u", "visible": True, "opacity": 1,
+         "level": "follow", "options": {}},
+        {"kind": "coastlines", "visible": True, "opacity": 1, "level": "follow",
+         "options": {}}]})
+
+
+def _reads_for_a_layered_view(tmp_path, monkeypatch, opacities):
+    """How many times the data is read to draw the layered view at each
+    opacity in turn, after the first."""
+    from grids import era5_like
+
+    gv = GenericViewer(era5_like(tmp_path / "era5.nc"))
+    reads = []
+    real = gv._cropped
+    monkeypatch.setattr(gv, "_cropped", lambda *a, **k: reads.append(a[0]) or real(*a, **k))
+    try:
+        gv.plot("t", 0, 0, "layers", list(gv.home), 600, 400, layers=_layered(opacities[0]))
+        reads.clear()
+        for op in opacities[1:]:
+            gv.plot("t", 0, 0, "layers", list(gv.home), 600, 400, layers=_layered(op))
+        return reads
+    finally:
+        gv.close()
+
+
+def test_drawing_layers_reads_each_layers_data(tmp_path, monkeypatch):
+    """Today: every layered view reads every layer again (the counter works)."""
+    assert _reads_for_a_layered_view(tmp_path, monkeypatch, [1.0, 1.0])
+
+
+@pytest.mark.xfail(strict=True, reason="planned: layers drawn as separate cached images "
+                                       "combined in the browser, so opacity, visibility "
+                                       "and order change without reading or drawing")
+def test_changing_a_layers_opacity_reads_no_data(tmp_path, monkeypatch):
+    assert _reads_for_a_layered_view(tmp_path, monkeypatch, [1.0, 0.7, 0.4]) == []

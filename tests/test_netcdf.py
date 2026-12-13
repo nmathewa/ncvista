@@ -63,3 +63,27 @@ def test_a_zarr_store_opens(tmp_path):
         assert gv.steps == 4 and "t" in gv.ds
     finally:
         gv.close()
+
+
+def test_a_rotated_pole_grid_is_refused_not_drawn_in_the_wrong_place(tmp_path):
+    import xarray as xr
+
+    path = tmp_path / "rotated.nc"
+    rlat, rlon = np.arange(-10.0, 10.1, 2.0), np.arange(-15.0, 15.1, 2.0)
+    xr.Dataset(
+        {"pr": (("rlat", "rlon"), np.ones((rlat.size, rlon.size)),
+                {"grid_mapping": "rotated_pole"}),
+         "rotated_pole": ((), 0, {"grid_mapping_name": "rotated_latitude_longitude",
+                                  "grid_north_pole_latitude": 39.25,
+                                  "grid_north_pole_longitude": -162.0})},
+        coords={"rlat": ("rlat", rlat, {"standard_name": "grid_latitude",
+                                        "units": "degrees"}),
+                "rlon": ("rlon", rlon, {"standard_name": "grid_longitude",
+                                        "units": "degrees"})}).to_netcdf(path)
+    gv = GenericViewer(path)
+    try:
+        assert gv.needs_setup and "rotated-pole" in gv.setup_problem
+        with pytest.raises(ValueError, match="rotated-pole"):
+            gv.configure({"y": "rlat", "x": "rlon"})
+    finally:
+        gv.close()

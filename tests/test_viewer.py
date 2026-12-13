@@ -82,3 +82,32 @@ def test_the_token_keeps_others_out(tmp_path):
 def test_the_viewer_lists_its_own_routes(served):
     routes = _json(served.get("/api/routes"))
     assert "/api/frame" in routes
+
+
+def test_a_box_with_no_data_is_refused_not_answered(served):
+    """An agent trusts the number it gets: a box off the grid, or reversed,
+    is an error, not the value at the grid's edge."""
+    for extent, says in (("0,10,40,50", "no data in the box"),
+                         ("120,100,-10,10", "is not a box")):
+        with pytest.raises(urllib.error.HTTPError) as err:
+            served.get("/api/extreme", var="t", time=0, level=0, extent=extent)
+        assert err.value.code == 400 and says in json.load(err.value)["error"]
+
+
+def test_the_largest_value_in_a_box_is_from_inside_the_box(served):
+    """The crop is padded by a cell for drawing; the answer is not."""
+    import xarray as xr
+
+    out = json.load(served.get("/api/extreme", var="t", time=0, level=0,
+                               extent="100,140,-10,10", what="max"))
+    with xr.open_dataset(served.viewer.files[0]) as ds:
+        box = ds.t.isel(valid_time=0, pressure_level=0).sel(
+            longitude=slice(100, 140), latitude=slice(10, -10))
+        assert out["value"] == pytest.approx(float(box.max()))
+        assert out["cells"] == int(box.count())
+
+
+def test_a_level_the_field_does_not_have_is_refused(served):
+    with pytest.raises(urllib.error.HTTPError) as err:
+        served.get("/api/probe", lon=120, lat=10, var="t", time=0, level=7)
+    assert err.value.code == 400 and "level 7" in json.load(err.value)["error"]
