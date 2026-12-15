@@ -3,7 +3,14 @@
 Everything here is registered into matplotlib's colormap registry under a
 namespaced name -- `cmo.thermal`, `ferret.rnb2`, `grads.rainbow` -- so a name
 means the same thing to a layer's validation, the fast map's palette and a
-matplotlib figure.
+matplotlib figure. The cmocean tables are vendored (cmocean/NOTICE.txt), as the
+Ferret ones are: ncvista needs no package for them. If cmocean is installed it
+registers its own, so importing it later in the same process cannot clash.
+
+`CATEGORIES` is the one list a person or an agent chooses from: the palettes
+grouped by what they are for, the most used group first and the best first
+within it. The page's picker, `/api/meta`, `/api/context` and the error for an
+unknown name all come from it.
 
 Registration happens on first use from a `--generic` code path, never on
 `import gmpas`: the MPAS viewer offers its own fixed list and does not change.
@@ -38,6 +45,49 @@ FERRET = ("default", "rnb2", "rainbow", "light_rainbow", "medium_rainbow",
 
 GRADS = ("grads.rainbow", "grads.default16")
 
+#: the vendored cmocean tables (cmocean/<name>-rgb.txt), in cmocean's own order
+CMOCEAN = ("thermal", "haline", "solar", "ice", "gray", "oxy", "deep", "dense", "algae",
+           "matter", "turbid", "speed", "amp", "tempo", "rain", "phase", "topo", "balance",
+           "delta", "curl", "diff", "tarn")
+
+#: group -> (when to use it, its palettes best first). Every palette is in one
+#: group; a test holds that. The first palette of the first group is the page's
+#: default.
+CATEGORIES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "Sequential": (
+        "one direction, low to high: temperature, wind speed, humidity",
+        ("viridis", "plasma", "magma", "cividis", "cmo.thermal", "cmo.matter", "cmo.speed",
+         "cmo.amp", "cmo.tempo", "cmo.dense", "cmo.deep", "cmo.solar", "cmo.turbid",
+         "cmo.algae", "ferret.default", "ferret.blue_green_yellow", "ferret.warm_cmyk")),
+    "Diverging": (
+        "anomalies and differences about a centre, often 0 (set `center`)",
+        ("RdBu_r", "coolwarm", "BrBG", "Spectral_r", "cmo.balance", "cmo.delta", "cmo.curl",
+         "cmo.diff", "cmo.tarn", "ferret.red_blue_centered", "ferret.blue_orange",
+         "ferret.blue_darkred", "ferret.brown_blue", "ferret.light_centered",
+         "ferret.white_centered", "ferret.no_green_centered", "ferret.centered")),
+    "Water, ice, rain": (
+        "precipitation, salinity, sea ice, moisture",
+        ("Blues", "cmo.rain", "cmo.haline", "cmo.ice", "ferret.bluescale",
+         "ferret.rain_cmyk")),
+    "Rainbow": (
+        "the classic look of ncview, Ferret and GrADS; hue changes faster than value",
+        ("turbo", "ferret.rainbow", "ferret.rnb2", "ferret.light_rainbow",
+         "ferret.medium_rainbow", "ferret.inverse_rainbow", "ferret.light_bottom")),
+    "Land and sea": (
+        "topography and bathymetry, with a break at sea level",
+        ("cmo.topo", "ferret.land_sea", "ferret.terrestrial", "ferret.dark_terrestrial")),
+    "One colour, grey": (
+        "a quiet field under contours or vectors",
+        ("cmo.gray", "ferret.grayscale", "ferret.redscale", "ferret.greenscale")),
+    "Cyclic and special": (
+        "cmo.phase for angles and phase that wrap; cmo.oxy for oxygen, low-oxygen break",
+        ("cmo.phase", "cmo.oxy")),
+    "Stepped": (
+        "one distinct colour per level, for classes and few levels",
+        ("ferret.ten_by_levels", "ferret.fifteen_by_levels", "ferret.rainbow_by_levels",
+         "ferret.categorical_12_step", "grads.rainbow", "grads.default16")),
+}
+
 _lock = threading.Lock()
 _done = False
 
@@ -60,38 +110,61 @@ def register() -> None:
         for cmap in builtin:
             if cmap.name not in colormaps:
                 colormaps.register(cmap, name=cmap.name)
-        _import_cmocean()
+        _register_cmocean(colormaps)
         _done = True
 
 
-def _import_cmocean():
-    """cmocean registers its `cmo.*` maps when imported; None if it can't be.
+def _register_cmocean(colormaps) -> None:
+    """The vendored cmocean tables as `cmo.<name>`, built as cmocean builds the
+    maps it registers: a ListedColormap of the table's rows. A name that is
+    already registered (cmocean itself, imported first) is left as it is."""
+    import importlib.util
 
-    cmocean 4.0.3 builds its maps with `ListedColormap(..., N=)`, which
-    matplotlib 3.11 deprecates and 3.13 removes (matplotlib/cmocean#121). The
-    warning is silenced here, and any failure to import -- not only a missing
-    package -- leaves the cmocean group empty rather than the viewer broken.
-    """
-    import warnings
+    from matplotlib.colors import ListedColormap
 
-    try:
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message="Passing 'N' to ListedColormap")
-            import cmocean.cm
-        return cmocean.cm
-    except Exception:
-        return None
+    if importlib.util.find_spec("cmocean") is not None:
+        # cmocean is installed: let it register its own, as it always has. Ours
+        # would make a later `import cmocean` (a script, a notebook) fail with
+        # "already registered". The tables are the same numbers.
+        import warnings
+
+        try:
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="Passing 'N' to ListedColormap")
+                import cmocean.cm  # noqa: F401
+        except Exception:
+            pass                                  # fall through to the vendored tables
+    folder = resources.files(__name__) / "cmocean"
+    for stem in CMOCEAN:
+        name = f"cmo.{stem}"
+        if name in colormaps:
+            continue
+        with resources.as_file(folder / f"{stem}-rgb.txt") as path:
+            rgb = np.loadtxt(path)
+        rgba = np.ones((rgb.shape[0], 4))
+        rgba[:, :3] = rgb
+        colormaps.register(ListedColormap(rgba, name=name), name=name)
 
 
 def groups() -> dict[str, list[str]]:
-    """Palette names by source, for the picker. cmocean is empty if absent."""
+    """Palette names by what they are for, for the picker and for a client:
+    `CATEGORIES` in order, the best first within each."""
     register()
-    from matplotlib import colormaps
+    return {label: list(names) for label, (_, names) in CATEGORIES.items()}
 
-    cm = _import_cmocean()
-    cmo = [f"cmo.{n}" for n in cm.cmapnames if f"cmo.{n}" in colormaps] if cm else []
-    return {"matplotlib": list(MATPLOTLIB), "cmocean": cmo,
-            "ferret": [f"ferret.{s}" for s in FERRET], "grads": list(GRADS)}
+
+def uses() -> dict[str, str]:
+    """Each group's one line on when to use it."""
+    return {label: use for label, (use, _) in CATEGORIES.items()}
+
+
+def choices(per_group: int = 4) -> str:
+    """A line saying what to choose from, by use: for the error an unknown name gets."""
+    parts = []
+    for label, (_, names) in CATEGORIES.items():
+        more = f", +{len(names) - per_group} more" if len(names) > per_group else ""
+        parts.append(f"{label}: {', '.join(names[:per_group])}{more}")
+    return "; ".join(parts) + " (all, with what each is for: `palettes` in /api/meta)"
 
 
 def known(name: str) -> bool:
@@ -111,7 +184,7 @@ def get(name: str, reverse: bool = False, under=None, over=None, bad=None):
     from matplotlib import colormaps
 
     if name not in colormaps:
-        raise ValueError(f"{name!r} is not a known colormap")
+        raise ValueError(f"{name!r} is not a known colormap; by use, {choices()}")
     cmap = colormaps[name]
     if reverse:
         cmap = cmap.reversed()

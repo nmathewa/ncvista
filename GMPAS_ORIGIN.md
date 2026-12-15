@@ -3,7 +3,7 @@
 ncvista started as gmpas's lat/lon add-on. To stand alone it carries copies of the core gmpas modules it used, in `src/ncvista/_base/`.
 
 - **Copied from:** gmpas (github.com/nmathewa/gmpas-lib), commit `e614181` (gmpas 0.11.1), on 2026-12-13.
-- **Modules:** `_reader`, `axes`, `cache`, `colour`, `dashboard`, `data`, `derive`, `jobs`, `layers`, `mesh`, `native`, `netcdf`, `paths`, `places`, `plot`, `projection`, `raster`, `script`, `series`, `style`, `timing`, `variables`, `viewer`.
+- **Modules:** `_reader`, `axes`, `cache`, `colour`, `dashboard`, `data`, `derive`, `jobs`, `layers`, `mesh`, `native`, `netcdf`, `paths`, `places`, `plot`, `projection`, `raster`, `script`, `series`, `style`, `timing`, `transcript`, `variables`, `viewer`.
 - **Data:** `palettes/` (including the Ferret palettes' `NOTICE.txt`), `places.json`, `variables.json`.
 - **Changed from the copies:**
   - `_addons` is ncvista's own, offering only the chat panel.

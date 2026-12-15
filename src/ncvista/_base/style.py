@@ -24,12 +24,17 @@ CMAPS = {
 }
 
 
+#: every figure that is saved or exported is drawn at this resolution; the live
+#: plot in the page is drawn at the screen's
+PRINT_DPI = 300
+
+
 @dataclass
 class Style:
     """Figure sizing and line weights, scaled per output target."""
 
     figsize: tuple[float, float] = (10.0, 6.0)
-    dpi: int = 130
+    dpi: int = PRINT_DPI
     coastline_lw: float = 0.6
     gridline_lw: float = 0.4
     edge_lw: float = 0.0          # cell outlines; 0 keeps big meshes readable
@@ -39,13 +44,13 @@ class Style:
     @classmethod
     def preset(cls, name: str = "paper") -> Style:
         if name == "poster":
-            return cls(figsize=(16.0, 9.0), dpi=200, coastline_lw=1.0,
+            return cls(figsize=(16.0, 9.0), dpi=PRINT_DPI, coastline_lw=1.0,
                        title_size=18.0, label_size=14.0)
         if name == "notebook":
-            return cls(figsize=(9.0, 5.0), dpi=100)
+            return cls(figsize=(9.0, 5.0), dpi=PRINT_DPI)
         if name == "mesh":
             # for inspecting mesh structure, cell outlines must be visible
-            return cls(figsize=(11.0, 7.0), dpi=150, edge_lw=0.15)
+            return cls(figsize=(11.0, 7.0), dpi=PRINT_DPI, edge_lw=0.15)
         return cls()
 
 

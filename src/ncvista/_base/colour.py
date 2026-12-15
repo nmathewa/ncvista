@@ -101,7 +101,7 @@ def centred(lo: float, hi: float, colour=None, vmin=None, vmax=None):
 
 
 def groups() -> dict[str, list[str]]:
-    """Every offered palette, by where it came from."""
+    """Every offered palette, grouped by what it is for."""
     palettes.register()
     return palettes.groups()
 
@@ -123,7 +123,10 @@ def describe() -> dict:
     names = [n for group in by_group.values() for n in group]
     return {"cmaps": names,
             "ramps": {n: ramp(n) for n in names},
+            # grouped by what they are for, the most used first and the best
+            # first within a group; `palette_use` says when to use each group
             "palettes": by_group,
+            "palette_use": palettes.uses(),
             "colour_options": OPTIONS}
 
 

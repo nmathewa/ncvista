@@ -180,6 +180,19 @@ PLOT_READ_BYTES = 256 * 1024 * 1024
 REDUCE_ASK_BYTES = 1 << 30
 #: how many reduced fields are kept (each is one float64 grid)
 REDUCED_KEPT = 8
+#: saved variables one file may hold
+SAVED_LIMIT = 50
+#: the most one block of an export holds in memory (netcdf_variables writes the
+#: rest to disk as it goes)
+EXPORT_CHUNK_BYTES = 32 << 20
+#: the reduced fields kept are also capped in bytes: one 0.1-degree grid is 290 MB
+REDUCED_KEPT_BYTES = 512 << 20
+#: words a saved variable may not be named: the expression grammar's, the script
+#: language's and the names a script reads a file by
+_RESERVED_NAMES = frozenset({
+    "hypot", "diff", "slice", "mean", "max", "min", "sum", "std", "median", "sel",
+    "isel", "np", "ds", "xr", "metpy", "mpcalc", "numpy", "math", "time", "month",
+    "year", "season", "hour", "true", "false", "none", *_derive.METPY})
 
 #: the longer side of a frame asked for with no size, in pixels: a client with
 #: no window (an agent, `curl`) is not sent the grid's own 5040 x 2521 at 0.1
@@ -219,6 +232,13 @@ HOV_RENDER_CELLS = 3_000_000
 #: kept as a name: `hovmoller` raises it when a job is superseded, and it is
 #: what `jobs.Jobs` catches to end a cancelled read quietly
 HovmollerCancelled = _jobs.Cancelled
+
+
+def _line_kwargs(line: dict | None) -> dict:
+    """A line plot's style as matplotlib names it: color, linewidth, linestyle, label."""
+    line = line or {}
+    return {k: line[k] for k in ("color", "linewidth", "linestyle", "label")
+            if line.get(k) not in (None, "")}
 
 
 def _hov_columns(lon_file: np.ndarray, cyclic: bool, lon0: float, lon1: float):
@@ -441,6 +461,9 @@ class GenericViewer:
         self._hov_jobs = _jobs.Jobs(name="ncvista-hovmoller")
         # big reductions over time, run once they are confirmed (reduce_progress)
         self._reduce_jobs = _jobs.Jobs(name="ncvista-reduce")
+        #: saved variables: a name for an expression of the file's fields, for the
+        #: session only (never written to the file); see `save_variable`
+        self._saved: dict[str, str] = {}
 
         try:
             self._build_grid()
@@ -955,6 +978,107 @@ class GenericViewer:
         return [name for name, da in self.ds.data_vars.items()
                 if self.lat_dim in da.dims and self.lon_dim in da.dims]
 
+    # -- saved variables: a name for an expression ------------------------------
+
+    def saved_variables(self) -> dict:
+        """The saved variables: name -> the expression each stands for."""
+        return dict(self._saved)
+
+    def _is_expression(self, var) -> bool:
+        """Whether `var` is a saved variable or an expression of map fields."""
+        try:
+            _derive.parse(self._expand(var), self._spatial_vars())
+        except KeyError:
+            return False
+        return True
+
+    def _expand(self, var):
+        """The expression a saved variable stands for; anything else as it is. A
+        saved name is used whole: every read below works on the expression, so a
+        saved variable gives exactly the numbers the same expression gives."""
+        return self._saved.get(var, var) if isinstance(var, str) else var
+
+    def save_variable(self, name: str, expr: str) -> dict:
+        """Keep `expr` under `name` for this session, as a variable of the page: in
+        the variable list, in layers and scripts, in the exports. Held in memory
+        only -- the file is never written. Saving a name again replaces it.
+
+        An expression of the file's own fields (the derive box's forms), a field
+        reduced over time included: that reduction is built once, on first use,
+        and kept (`_reduced`), so stepping through time is as quick as for a
+        variable of the file. A saved variable is used whole, not inside another
+        expression: write the full expression to combine it. Raises ValueError."""
+        name, expr = str(name or "").strip(), str(expr or "").strip()
+        if not re.fullmatch(r"[A-Za-z_]\w{0,63}", name):
+            raise ValueError(f"name={name!r}: a saved variable's name is a letter or _ "
+                             f"then letters, digits or _ (at most 64), so a script can "
+                             f"write it")
+        if name.lower() in {str(n).lower() for n in self.ds.variables}:
+            raise ValueError(f"{name!r} is already a variable of this file; choose "
+                             f"another name")
+        if name.lower() in _RESERVED_NAMES or re.fullmatch(r"data\d+", name.lower()):
+            raise ValueError(f"{name!r} is a word the expressions and scripts use; "
+                             f"choose another name")
+        if not expr:
+            raise ValueError("expr is needed: an expression of the file's fields, "
+                             "e.g. sst - sst.mean('time')")
+        if name not in self._saved and len(self._saved) >= SAVED_LIMIT:
+            raise ValueError(f"at most {SAVED_LIMIT} saved variables; delete one first")
+        for word in re.findall(r"[A-Za-z_]\w*", expr):
+            if word in self._saved or word == name:
+                raise ValueError(f"{word!r} is a saved variable, and a saved variable is "
+                                 f"used whole, not inside another: write the full "
+                                 f"expression ({self._saved.get(word, expr)})")
+        try:
+            plan = _derive.parse(expr, self._spatial_vars())
+        except KeyError as exc:
+            raise ValueError(f"{expr}: {exc.args[0]}") from None
+        if not self.scanning:
+            for term in _derive.terms(plan):
+                try:
+                    _derive.steps_for(term[3], self.labels)
+                except KeyError as exc:
+                    raise ValueError(f"{term[4]}: {exc.args[0]}") from None
+        self._check_level(expr, 0)
+        self._saved[name] = expr
+        return self._saved_row(name, expr)
+
+    def delete_variable(self, name: str) -> dict:
+        """Forget a saved variable. Raises ValueError for one that is not."""
+        name = str(name or "").strip()
+        if name not in self._saved:
+            have = ", ".join(self._saved) or "none"
+            raise ValueError(f"{name!r} is not a saved variable (saved: {have})")
+        del self._saved[name]
+        return {"deleted": name, "saved": dict(self._saved)}
+
+    def _saved_row(self, name: str, expr: str) -> dict:
+        """A saved variable as `describe` lists a variable. Its levels are those of
+        the fields it uses: the file's level axis when they share one, none when
+        they do not agree (the same rule as the derive box)."""
+        plan = _derive.parse(expr, self._spatial_vars())
+        names = self._spatial_vars()
+        used = list(dict.fromkeys(
+            n for n in (_derive.resolve(w, names)
+                        for w in re.findall(r"[A-Za-z_]\w*", expr)) if n))
+        owners = [(n, self._stack_dims(self.ds[n])) for n in used]
+        owners = [(n, stack) for n, stack in owners if stack]
+        levels, dim, extra, pinned = 1, "", {}, []
+        if owners:
+            first, stack = owners[0]
+            size = int(self.ds[first].sizes[stack[0]])
+            if all(s[0] == stack[0] and int(self.ds[n].sizes[s[0]]) == size
+                   for n, s in owners):
+                levels, dim, pinned = size, stack[0], stack[1:]
+                extra = self._level_values(dim)
+        return {"name": name, "label": f"{name} = {expr}", "units": "",
+                "units_source": "", "static": False, "levels": levels, **extra,
+                "dim": dim, "pinned": pinned, "spatial": True,
+                "kinds": self.kinds(name),
+                # a saved variable: the page marks it and offers to delete it
+                "saved": True, "derived": expr,
+                "reduces": bool(_derive.terms(plan))}
+
     def _level_values(self, dim: str) -> dict:
         """The level axis's own values, when the file gives it a numeric
         coordinate: what lets a level be asked for as 850 rather than as 5."""
@@ -983,6 +1107,38 @@ class GenericViewer:
             return str(attrs.get("units", ""))
         return about
 
+    def _expr_units(self, expr: str) -> str:
+        """The units of an expression of fields when they are certain, else "".
+
+        A field, its step difference, and a sum or difference of fields that
+        share their units (a field less its time mean, `sst - sst.mean('time')`)
+        keep them. A number on either side (`sst - 273.15` is no longer kelvin),
+        a product or a quotient, and a MetPy result say nothing.
+        """
+        try:
+            plan = _derive.parse(self._expand(expr), self._spatial_vars())
+        except (KeyError, ValueError):
+            return ""
+        about = self._about(0)
+
+        def units(part):
+            if isinstance(part, str):
+                return str(about(part))
+            if isinstance(part, tuple) and part and part[0] == "reduced" \
+                    and isinstance(part[1], str) and part[2] != "sum":
+                return str(about(part[1]))
+            return None                          # a number, or something derived
+        form = plan[0]
+        if form in ("field", "diff"):
+            return units(plan[1]) or ""
+        if form == "hypot":
+            a, b = units(plan[1]), units(plan[2])
+        elif form == "binary" and plan[1] in "+-":
+            a, b = units(plan[2]), units(plan[3])
+        else:
+            return ""
+        return a if a and a == b else ""
+
     def _stack_dims(self, da) -> list[str]:
         """Every axis of `da` that is not lat, lon or time, vertical first.
 
@@ -998,6 +1154,7 @@ class GenericViewer:
         """Refuse a level that the field asked for does not have. An
         expression has the levels of its deepest field: `t - t2m` at level 3
         is t's level 3 against t2m, which has none and is read as it is."""
+        shown, var = var, self._expand(var)
         names = [var] if var in self.ds.data_vars else \
             [n for n in re.findall(r"[A-Za-z_]\w*", var) if n in self.ds.data_vars]
         most = 1
@@ -1007,7 +1164,7 @@ class GenericViewer:
                 most = max(most, int(self.ds[name].sizes[stack[0]]))
         if not -most <= int(level) < most:
             have = "has no levels" if most == 1 else f"has levels 0 to {most - 1}"
-            raise ValueError(f"level {level} is outside {var!r}: it {have}")
+            raise ValueError(f"level {level} is outside {shown!r}: it {have}")
 
     def _check_box(self, extent) -> tuple[float, float, float, float]:
         """`extent` as (west, east, south, north), refused when it is not one
@@ -1047,13 +1204,15 @@ class GenericViewer:
 
     def kinds(self, name: str) -> list[str]:
         """What `plot` can draw for this variable, first entry the default."""
-        if name not in self.ds.variables:        # an expression of map fields
-            _derive.parse(name, self._spatial_vars())
-            return ["map", "layers"]
+        if name in self._saved or name not in self.ds.variables:
+            # an expression of map fields, saved or typed: the map, its value at a
+            # point through the steps (the series), and layers
+            _derive.parse(self._expand(name), self._spatial_vars())
+            return ["map", *(["series"] if len(self._steps) > 1 else []), "layers"]
         da = self.ds[name]
         if self.lat_dim in da.dims and self.lon_dim in da.dims:
             out = ["map", *_GRID_KINDS, "hist"]
-            if self.time_name in da.dims or len(self.files) > 1:
+            if (self.time_name in da.dims or len(self.files) > 1) and len(self._steps) > 1:
                 out.append("series")
                 out.append("hovmoller")
             if self._stack_dims(da):
@@ -1094,6 +1253,11 @@ class GenericViewer:
                 "kinds": self.kinds(name),
             })
         variables.sort(key=lambda v: (not v["spatial"], v["static"], v["name"]))
+        for name, expr in self._saved.items():       # after the file's own, marked
+            try:
+                variables.append(self._saved_row(name, expr))
+            except (KeyError, ValueError):           # its fields went with a remap
+                continue
         return {
             "file": self.title,
             "mesh": self.path.name,        # not read by the frontend; kept for the contract
@@ -1129,7 +1293,42 @@ class GenericViewer:
             "reduce_expressions": True,
             "setup": self.setup(),
             "variables": variables,
+            **self._datasets_meta(),
         }
+
+    def _datasets_meta(self) -> dict:
+        """Which files are open beside this one, for a script's `b.t2m` and the page's
+        file selector; nothing when one file is open (the page is then as it was)."""
+        if len(self.peers) < 2:
+            return {}
+        info = {}
+        for ident, other in self.peers.items():
+            info[ident] = {"num": other.num, "file": Path(str(other.path)).name,
+                           "spatial": other._spatial_vars(),
+                           "levels": other._level_counts(),
+                           "steps": len(other._steps), "labels": list(other.labels),
+                           "first": other.labels[0] if other.labels else "",
+                           "last": other.labels[-1] if other.labels else ""}
+        return {"datasets": list(self.peers), "dataset_info": info,
+                "ident": self.ident, "dataset_num": self.num,
+                "dataset_rows": self.dataset_rows()}
+
+    def dataset_rows(self) -> list[dict]:
+        """One compact row per open file (SHOW DATA): number, id, file name, grid,
+        variable count, first and last time label, steps, and whether it is the
+        file on the page."""
+        rows = []
+        for ident, other in (self.peers or {self.ident or "": self}).items():
+            labels = list(other.labels)
+            rows.append({"num": other.num, "id": ident,
+                         "file": Path(str(other.path)).name,
+                         "grid": [int(other.ny), int(other.nx)],
+                         "variables": len(other.ds.data_vars),
+                         "first": labels[0] if labels else "",
+                         "last": labels[-1] if labels else "",
+                         "steps": len(other._steps),
+                         "primary": other is self})
+        return rows
 
     # -- map frames ------------------------------------------------------
 
@@ -1144,6 +1343,7 @@ class GenericViewer:
     def reduce_cost(self, var: str, level: int) -> dict:
         """What drawing `var` would read for its fields reduced over time that
         are not built yet: {"steps", "bytes", "done"}."""
+        var = self._expand(var)
         try:
             plan = _derive.parse(var, self._spatial_vars())
         except KeyError:
@@ -1164,6 +1364,7 @@ class GenericViewer:
         if self.scanning:
             raise ValueError("this run's time axis is still being read; ask again "
                              "in a moment")
+        var = self._expand(var)
         try:
             cost = self.reduce_cost(var, level)
         except KeyError as exc:
@@ -1188,6 +1389,7 @@ class GenericViewer:
 
     def reduce_cancel(self, var: str, level: int) -> bool:
         """Stop building `var`'s reductions: the user moved on."""
+        var = self._expand(var)
         return self._reduce_jobs.cancel(("reduce", var, int(level), len(self._steps)))
 
     def _reduced(self, term: tuple, level: int, progress=None, cancel=None,
@@ -1253,7 +1455,10 @@ class GenericViewer:
         if _derive.derived(term):
             got.attrs = {}                     # ... or, derived, not an operand's
         self._reduced_fields[key] = got
-        while len(self._reduced_fields) > REDUCED_KEPT:
+        # a count and a byte cap: one 0.1-degree grid is 290 MB, eight are not kept
+        while len(self._reduced_fields) > REDUCED_KEPT or (
+                len(self._reduced_fields) > 1 and sum(
+                    f.nbytes for f in self._reduced_fields.values()) > REDUCED_KEPT_BYTES):
             self._reduced_fields.popitem(last=False)
         return got
 
@@ -1264,6 +1469,7 @@ class GenericViewer:
         own order, then gathers -- a zoomed view of a global grid does not
         read the globe.
         """
+        var = self._saved.get(var, var)
         frow = (self.lat.size - 1 - rows) if self._lat_flip else rows
         fcol = (self.lon.size - 1 - cols) if self._lon_flip else cols
         if var not in self.ds.data_vars:
@@ -1284,6 +1490,7 @@ class GenericViewer:
     def _gather_points(self, var, step, level, rows, cols) -> np.ndarray:
         """Values at paired ascending-order (row, col) indices: `_gather` for
         a projected view, whose pixels are not a lat x lon product."""
+        var = self._saved.get(var, var)
         frow = (self.lat.size - 1 - rows) if self._lat_flip else rows
         fcol = (self.lon.size - 1 - cols) if self._lon_flip else cols
         if var not in self.ds.data_vars:
@@ -1379,6 +1586,7 @@ class GenericViewer:
         byte; with them, `palettes.encode`, and `meta["colorbar"]` describes
         the bar the page should draw beside it. With `proj`, (name, params)
         from `ncvista._base.projection`, `extent` is in that projection's units."""
+        var = self._expand(var)
         nx, ny = self.frame_size(nx, ny, extent, proj)
         if vmin is not None and vmax is not None and vmin > vmax:
             raise ValueError(f"vmin ({vmin:g}) is above vmax ({vmax:g})")
@@ -1618,7 +1826,8 @@ class GenericViewer:
         name = re.sub(r"\W+", "_", str(var)).strip("_") or "field"
         da = da.rename(name)
         if var not in self.ds.data_vars:
-            da.attrs = {"long_name": str(var)}
+            da.attrs = {"long_name": str(var),
+                        **({"expression": self._saved[var]} if var in self._saved else {})}
         return da
 
     def stats(self, var, time, level, extent) -> dict:
@@ -1666,14 +1875,20 @@ class GenericViewer:
         from ._base.viewer import profile_body
 
         if var not in self.ds.data_vars:
-            raise ValueError(f"{var!r} is a derived expression; take the profile "
-                             f"of the underlying variable(s) instead")
-        first = self.ds[var]
-        if not (self.lat_dim in first.dims and self.lon_dim in first.dims):
-            raise ValueError(f"{var!r} is not on the lat/lon grid, so it has no "
-                             f"profile at a point")
-        i, j = self._point(lon, lat)
-        da = self._profile_at(var, int(time), lon, lat)
+            if not self._is_expression(var):
+                raise ValueError(f"{var!r} is not a map variable, so it has no profile "
+                                 f"at a point")
+            label = str(var)
+            i, j = self._point(lon, lat)
+            da = self._profile_expr(var, int(time), lon, lat)
+        else:
+            first = self.ds[var]
+            if not (self.lat_dim in first.dims and self.lon_dim in first.dims):
+                raise ValueError(f"{var!r} is not on the lat/lon grid, so it has no "
+                                 f"profile at a point")
+            label = _data.field_label(self.ds[var])
+            i, j = self._point(lon, lat)
+            da = self._profile_at(var, int(time), lon, lat)
         dim = str(da.dims[0])
         coord = self.ds[dim] if dim in self.ds.variables else None
         numeric = coord is not None and np.issubdtype(coord.dtype, np.number)
@@ -1690,8 +1905,7 @@ class GenericViewer:
                 "values": np.asarray(da.values, dtype=np.float64)}
         point = {"cell": i * self.lon.size + j, "lon": round(float(self.lon[j]), 4),
                  "lat": round(float(self.lat[i]), 4)}
-        return profile_body(point, _data.field_label(self.ds[var]),
-                            self.labels[int(time)], prof)
+        return profile_body(point, label, self.labels[int(time)], prof)
 
     def series_at_point(self, lon, lat, var, level=0, blocking=False) -> dict:
         """The clicked grid point's value at every step, as the page wants it.
@@ -1699,11 +1913,20 @@ class GenericViewer:
         The same shape the MPAS viewer answers with, through the same runner:
         a count while it reads, the numbers when it is done.
         """
-        if var not in self._spatial_vars():
+        expr = self._expand(var)
+        derived = expr not in self.ds.data_vars       # an expression, saved or typed
+        if derived:
+            try:
+                _derive.parse(expr, self._spatial_vars())
+            except KeyError as exc:
+                raise ValueError(f"{var!r} is not a map variable, nor an expression of "
+                                 f"them, so it has no series at a point: "
+                                 f"{exc.args[0]}") from None
+        elif var not in self._spatial_vars():
             raise ValueError(f"{var!r} is not a map variable, so it has no "
                              f"series at a point")
         i, j = self._point(lon, lat)              # raises off-grid, with the point
-        key = ("series", var, i, j, int(level))
+        key = ("series", expr, i, j, int(level))
 
         def work(progress, cancel, publish=None):
             # The step axis is provisional while the scan counts files, and a
@@ -1713,6 +1936,8 @@ class GenericViewer:
                 if cancel is not None and cancel.is_set():
                     raise _jobs.Cancelled()
                 _time.sleep(0.05)
+            if derived:        # each field's own series, then the expression over them
+                return self._expr_series(expr, lon, lat, int(level), progress, cancel)
             n = len(self._steps)
             # A strided pass first, for the same reason the MPAS side has one:
             # the shape is legible long before every file has been opened.
@@ -1751,7 +1976,8 @@ class GenericViewer:
         return {"cell": i * self.lon.size + j,
                 "lon": round(float(self.lon[j]), 4),
                 "lat": round(float(self.lat[i]), 4),
-                "label": _data.field_label(self.ds[var]),
+                "label": _data.field_label(self.ds[var]) if var in self.ds.data_vars
+                else str(var),
                 "labels": labels,
                 "values": [None if not np.isfinite(v) else float(v) for v in values]}
 
@@ -1770,6 +1996,12 @@ class GenericViewer:
                 "Hovmöller over steps whose numbering is about to change would "
                 "mix them up -- try again when the scan finishes"
             )
+        if var not in self.ds.data_vars and self._is_expression(var):
+            what = f" ({self._saved[var]})" if var in self._saved else ""
+            raise ValueError(f"{var!r} is an expression{what}"
+                             f"; a Hovmöller is of a variable of the file: take it of "
+                             f"the underlying variable(s). A map, layers and the series "
+                             f"at a point work for an expression")
         if var not in self._spatial_vars():
             raise ValueError(f"{var!r} is not on the map, so it has no Hovmöller")
         lat0, lat1 = (float(v) for v in band)
@@ -1788,6 +2020,11 @@ class GenericViewer:
         a, b = (0, n - 1) if steps is None else (int(steps[0]), int(steps[1]))
         if not 0 <= a <= b < n:
             raise ValueError(f"steps {a}..{b} are outside 0..{n - 1}")
+        if b - a < 1:
+            raise ValueError(
+                f"a Hovmöller needs at least two time steps, and steps {a}..{b} "
+                f"are {b - a + 1}" + (" (this run has one step: use the map)"
+                                      if n < 2 else "; widen the step range"))
         snapshot = tuple(self._steps[a:b + 1])     # a plain list slice: atomic
 
         estimate = len(snapshot) * x.size * 8
@@ -1979,6 +2216,19 @@ class GenericViewer:
         """
         import xarray as xr
 
+        expr = self._expand(var)
+        if expr not in self.ds.data_vars:           # an expression, saved or typed
+            fields = _derive.fields(_derive.parse(expr, self._spatial_vars()))
+            values = self._expr_series(expr, lon, lat, level, progress, cancel)
+            base = self._series_at(fields[0], lon, lat, level) if fields else None
+            units = self._expr_units(expr)
+            if base is not None and base.size == values.size:
+                out = base.copy(data=values).rename(str(var))
+                out.attrs = {"units": units} if units else {}
+                return out
+            return xr.DataArray(values, dims=("step",), name=str(var),
+                                coords={"step": np.arange(values.size)},
+                                attrs={"units": units} if units else {})
         i, j = self._point(lon, lat)
         where = self._file_index(i, j)
         values, times = [], []
@@ -2044,6 +2294,40 @@ class GenericViewer:
                 progress(done + 1, len(plan))
         return out
 
+    def _expr_series(self, expr: str, lon: float, lat: float, level: int = 0,
+                     progress=None, cancel=None) -> np.ndarray:
+        """An expression of fields at one point, one value per step, aligned to
+        `self._steps` like `_series_values`. Each field is read at that cell only,
+        for every step (the series' own fast read); the expression is then run once
+        over those series by `derive.evaluate` -- the same arithmetic as the map,
+        in float64 -- and a field reduced over time takes its cached value at the
+        cell. Held: a few series of one number per step, nothing of the grid."""
+        plan = _derive.parse(expr, self._spatial_vars())
+        i, j = self._point(lon, lat)
+        where = self._file_index(i, j)
+        fields = _derive.fields(plan)
+        series = {}
+        for k, name in enumerate(fields):
+            series[name] = self._series_values(
+                name, lon, lat, int(level), cancel=cancel,
+                progress=None if progress is None else
+                (lambda d, t=None, k=k: progress(k * (t or 1) + d, len(fields) * (t or 1))))
+
+        def read(name, _step):
+            return series[name]
+
+        def reduce(term):
+            return np.asarray(self._reduced(term, int(level)).isel(where).values,
+                              dtype=np.float64)
+        if plan[0] == "diff":                       # this step minus the one before
+            cur = series[plan[1]]
+            out = np.full_like(cur, np.nan)
+            out[1:] = cur[1:] - cur[:-1]
+            return out
+        out = _derive.evaluate(plan, 0, read, reduce, self._about(int(level)))
+        return np.broadcast_to(np.asarray(out, dtype=np.float64),
+                               (len(self._steps),)).copy()
+
     def _series_block(self, path, var: str) -> int:
         """How many steps of a file are read under one hold of the lock: whole
         chunks of its time axis (so none is decompressed twice), about sixteen
@@ -2078,6 +2362,34 @@ class GenericViewer:
                 if keep.size == keep[-1] - keep[0] + 1 else keep
             vals = np.asarray(da.isel({self.time_name: pick}).values, dtype=np.float64)
             return keep, np.atleast_1d(vals)
+
+    def _profile_expr(self, var: str, time: int, lon: float, lat: float):
+        """An expression's column down the levels at one point and step: each
+        field's own column (`_profile_at`), the expression run over them. Not for a
+        field reduced over time (that is built for one level at a time) or a MetPy
+        calculation (it needs one level's pressure)."""
+        expr = self._expand(var)
+        plan = _derive.parse(expr, self._spatial_vars())
+        if plan[0] == "metpy" or _derive.terms(plan):
+            raise ValueError(f"{var!r}: a profile of an expression with a MetPy "
+                             f"calculation or a reduction over time is not drawn; take "
+                             f"the profile of the underlying variable(s), or of "
+                             f"an expression of fields alone (a - b, q * 1000, hypot)")
+        got: dict = {}
+
+        def read(name, step):
+            if (name, step) not in got:
+                got[(name, step)] = self._profile_at(name, step, lon, lat)
+            return np.asarray(got[(name, step)].values, dtype=np.float64)
+        try:
+            values = _derive.evaluate(plan, int(time), read)
+        except ValueError:
+            raise ValueError(f"{var!r}: its fields are not on one level axis, so "
+                             f"there is no profile of the expression") from None
+        first = next(iter(got.values()))
+        out = first.copy(data=values).rename(str(var))
+        out.attrs = {}
+        return out
 
     def _profile_at(self, var: str, time: int, lon: float, lat: float):
         """`var` along its level axis at one point and step, as a DataArray."""
@@ -2227,8 +2539,10 @@ class GenericViewer:
         float64, as the fast map evaluates it (`_gather`), so a figure, a
         question and a click on the map give one number for one cell.
         """
+        label, var = var, self._expand(var)       # a saved variable keeps its name
         if var in self.ds.data_vars:
-            return self._cropped_field(var, time, level, extent)
+            da = self._cropped_field(var, time, level, extent)
+            return da if label == var else da.rename(label)
         plan = _derive.parse(var, self._spatial_vars())
         crops: list = []
 
@@ -2246,7 +2560,7 @@ class GenericViewer:
 
         values = _derive.evaluate(plan, time, read, reduce, self._about(level))
         out = crops[0].copy(data=values)
-        out.name = var
+        out.name = label
         if plan[0] != "field":
             out.attrs = {}                     # the operand's units are not its own
         return out
@@ -2290,7 +2604,8 @@ class GenericViewer:
             return da.load()
 
     def _draw(self, fig, var, time, level, kind, extent, cmap, vmin, vmax, lon, lat,
-              hov=None, layers=None, colour=None, sec=None):
+              hov=None, layers=None, colour=None, sec=None, part=None, pos=None,
+              line=None):
         """Put one plot on `fig`. Shared by the live plot, figures and GIF frames."""
         import matplotlib.pyplot as plt  # noqa: F401  (backend already chosen)
 
@@ -2298,7 +2613,7 @@ class GenericViewer:
             raise ValueError(f"{kind!r} is not a plot of {var!r}; one of {self.kinds(var)}")
         if kind == "layers":
             stack = self.layer_stack(layers, var)
-            return _layers.draw(self, fig, stack, time, level, extent)
+            return _layers.draw(self, fig, stack, time, level, extent, part, pos)
         if kind == "hovmoller":
             return self._draw_hovmoller(fig, var, time, level, extent, cmap, vmin, vmax,
                                         hov)
@@ -2393,13 +2708,17 @@ class GenericViewer:
             return ax
 
         ax = fig.add_subplot()
+        line = line or {}
         if spatial and kind == "hist":
-            self._cropped(var, time, level, extent).plot.hist(ax=ax)
+            hkw = {k: line[k] for k in ("bins", "color") if k in line}
+            self._cropped(var, time, level, extent).plot.hist(ax=ax, **hkw)
             ax.set_title(self._title(var, time, level))
         elif kind == "series":
             pt = (lon, lat) if lon is not None else self._centre(extent)
-            self._series_at(var, *pt, level=level).plot.line(ax=ax)
-            ax.set_title(f"{var} at {pt[1]:.2f}°, {pt[0]:.2f}°")
+            self._draw_series(ax, self._series_at(var, *pt, level=level), line)
+            level_text = self._level_text(var, level)
+            ax.set_title(f"{var} at {pt[1]:.2f}°, {pt[0]:.2f}°"
+                         + (f" · {level_text}" if level_text else ""))
         elif kind == "profile":
             pt = (lon, lat) if lon is not None else self._centre(extent)
             da = self._profile_at(var, time, *pt)
@@ -2407,7 +2726,9 @@ class GenericViewer:
             down = (dim in self._vertical and dim in self.ds.variables and (
                 str(self.ds[dim].attrs.get("positive", "")).lower() == "down"
                 or _norm_units(self.ds[dim]) in _PRESSURE_UNITS))
-            da.plot.line(ax=ax, y=dim, yincrease=not down)
+            da.plot.line(ax=ax, y=dim, yincrease=not down, **_line_kwargs(line))
+            if line.get("label"):
+                ax.legend()
             ax.set_title(f"{var} at {pt[1]:.2f}°, {pt[0]:.2f}° · "
                          f"{self.labels[time]}")
         else:
@@ -2423,6 +2744,34 @@ class GenericViewer:
                     if kind in _GRID_KINDS else {}
                 getattr(da.plot, kind)(ax=ax, **opts)
         return ax
+
+    @staticmethod
+    def _draw_series(ax, da, line: dict) -> None:
+        """A point's series as a line. Where the point has no data at all (land,
+        for a sea field) the plot keeps the series' own time axis and says so, not
+        matplotlib's empty one; a single value, which a line cannot show, is a
+        marker."""
+        kw = _line_kwargs(line)
+        values = np.asarray(da.values, dtype=float)
+        finite = int(np.isfinite(values).sum())
+        if finite == 1 or values.size == 1:
+            kw.setdefault("marker", "o")
+        da.plot.line(ax=ax, **kw)
+        if kw.get("label"):
+            ax.legend()
+        if finite == 0:
+            import matplotlib.dates as mdates
+
+            x = np.asarray(da[da.dims[0]].values)
+            if x.size:
+                num = (mdates.date2num(x) if np.issubdtype(x.dtype, np.datetime64)
+                       else x.astype(float))
+                lo, hi = float(num[0]), float(num[-1])
+                ax.set_xlim(lo - 0.5, hi + 0.5) if lo == hi else ax.set_xlim(lo, hi)
+            ax.set_ylim(0, 1)
+            ax.set_yticks([])
+            ax.text(0.5, 0.5, "no data at this point", ha="center", va="center",
+                    transform=ax.transAxes, fontsize=14, color="0.35")
 
     def _hov_method(self, da, method: str) -> str:
         """The drawing a Hovmöller gets. "auto": filled contours while that is
@@ -2524,6 +2873,16 @@ class GenericViewer:
 
     def _level_text(self, var: str, level: int) -> str:
         """`pressure_level 500 hPa`, or "" for a variable with no level axis."""
+        if var not in self.ds.variables:        # a saved variable: its operands' axis
+            try:
+                plan = _derive.parse(self._expand(var), self._spatial_vars())
+                real = _derive.fields(plan) or [t[1] for t in _derive.terms(plan)
+                                                if isinstance(t[1], str)]
+            except (KeyError, ValueError):
+                real = []
+            if not real:
+                return ""
+            var = real[0]
         stack = self._stack_dims(self.ds[var])
         if not stack:
             return ""
@@ -2552,14 +2911,59 @@ class GenericViewer:
         if stack is None or stack == "":
             stack = _layers.default_stack(var)
         names = self._spatial_vars()
+        return _layers.clean(stack, names + sorted(self._saved), self._level_counts(),
+                             self._deriver(names),
+                             self._dataset_check if self.peers else None)
 
+    def _deriver(self, names):
         def derived(name: str) -> bool:
+            if name in self._saved:
+                return True         # a saved reduction is built once, not per step
+            if re.search(r"\.\s*(mean|max|min|sum|std|median)\s*\(", name):
+                return False        # a reduction over time: one step per layer
             try:
                 _derive.parse(name, names)
             except KeyError:
                 return False
             return True
-        return _layers.clean(stack, names, self._level_counts(), derived)
+        return derived
+
+    # -- several open files ---------------------------------------------
+
+    #: id -> viewer of every file open beside this one (shared with the session
+    #: that opened them); empty when one file is open
+    peers: dict = {}
+    ident: str = ""
+    #: the number the session gave this file, by open order (0: no session)
+    num: int = 0
+
+    def dataset_id(self, ref) -> str:
+        """The id of the open file `ref` names: its id, or its number (`2`, `d=2`).
+        A ValueError lists what is open, by number, id and file."""
+        text = str(ref).strip()
+        if text and (text == self.ident or text in self.peers):
+            return text
+        number = re.fullmatch(r"(?:d\s*=\s*)?(\d+)", text)
+        if number:
+            for ident, other in (self.peers or {self.ident: self}).items():
+                if other.num == int(number[1]):
+                    return ident
+        rows = self.dataset_rows()
+        known = ", ".join(f"{r['num']} {r['id']} ({r['file']})" for r in rows)
+        raise ValueError(f"no open file {text!r}: a file is named by its number or "
+                         f"its id; open ids: {known}")
+
+    def dataset(self, ident: str):
+        """The viewer of the open file named `ident` (this one's own id included);
+        its number names it too."""
+        ident = self.dataset_id(ident)
+        return self if ident == self.ident else self.peers[ident]
+
+    def _dataset_check(self, ident: str):
+        """(spatial variables, level counts, derive check) of another open file."""
+        other = self.dataset(ident)
+        names = other._spatial_vars()
+        return names, other._level_counts(), other._deriver(names), other.ident
 
     def _level_counts(self) -> dict[str, int]:
         """Each map variable's level-axis length, for checking pinned levels."""
@@ -2567,12 +2971,17 @@ class GenericViewer:
         for name in self._spatial_vars():
             dims = self._stack_dims(self.ds[name])
             counts[name] = int(self.ds[name].sizes[dims[0]]) if dims else 1
+        for name, expr in self._saved.items():
+            try:
+                counts[name] = self._saved_row(name, expr)["levels"]
+            except (KeyError, ValueError):
+                continue
         return counts
 
     def bind_preset(self, stack, mapping: dict | None = None) -> dict:
         """A saved layer preset fitted to this file -- see `layers.bind`."""
-        mapped, _ = _layers.bind(stack, self._spatial_vars(), self._level_counts(),
-                                 mapping)
+        mapped, _ = _layers.bind(stack, self._spatial_vars() + sorted(self._saved),
+                                 self._level_counts(), mapping)
         return mapped
 
     def _centre(self, extent) -> tuple[float, float]:
@@ -2580,17 +2989,23 @@ class GenericViewer:
 
     def _render(self, var, time, level, kind, extent, figsize, dpi,
                 cmap=None, vmin=None, vmax=None, lon=None, lat=None, hov=None,
-                meta=None, layers=None, colour=None, sec=None) -> bytes:
+                meta=None, layers=None, colour=None, sec=None,
+                part=None, pos=None, line=None) -> bytes:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
 
-        fig = plt.figure(figsize=figsize, dpi=dpi, layout="constrained")
+        # a layer on its own is bare and transparent, on axes where the whole
+        # figure's are (see `layers.draw`); the rest is drawn as usual
+        alone = kind == "layers" and part is not None and part != "chrome"
+        fig = plt.figure(figsize=figsize, dpi=dpi, layout=None if alone else "constrained")
         try:
             ax = self._draw(fig, var, time, level, kind, extent, cmap, vmin, vmax,
-                            lon, lat, hov, layers, colour, sec)
+                            lon, lat, hov, layers, colour, sec, part, pos, line)
             buf = io.BytesIO()
-            fig.savefig(buf, format="png", dpi=dpi)
+            fig.savefig(buf, format="png", dpi=dpi, transparent=alone)
+            if meta is not None and kind == "layers":
+                meta["pos"] = [float(v) for v in ax.get_position().bounds]
             if meta is not None and kind == "hovmoller":
                 meta.update(self._hov_axis(fig, ax))
             return buf.getvalue()
@@ -2599,7 +3014,8 @@ class GenericViewer:
 
     def plot(self, var, time, level, kind, extent, width=900, height=560,
              cmap=None, vmin=None, vmax=None, lon=None, lat=None, hov=None,
-             meta=None, layers=None, colour=None, sec=None) -> bytes:
+             meta=None, layers=None, colour=None, sec=None,
+             part=None, pos=None, line=None) -> bytes:
         """The live plot pane: `kind` drawn at the browser's pixel size.
 
         `hov` holds a Hovmöller's band, longitudes, steps, method and time
@@ -2611,13 +3027,13 @@ class GenericViewer:
         width, height = self.plot_size(width, height)
         return self._render(var, time, level, kind, extent,
                             (width / 100, height / 100), 100, cmap, vmin, vmax, lon, lat,
-                            hov, meta, layers, colour, sec)
+                            hov, meta, layers, colour, sec, part, pos, line)
 
     # -- export ------------------------------------------------------------
 
     def figure(self, var, time, level, extent, cmap, vmin, vmax, style="paper",
                kind="map", lon=None, lat=None, hov=None, layers=None,
-               colour=None, sec=None) -> bytes:
+               colour=None, sec=None, line=None) -> bytes:
         """A publication-shaped figure of what is on screen.
 
         Sized by the same `Style` presets as the MPAS path. The fast map
@@ -2639,12 +3055,17 @@ class GenericViewer:
                 {"kind": "coastlines"}, {"kind": "gridlines"}]}
         elif var not in self._spatial_vars() and kind == "map":
             kind = "auto"
+        if kind == "layers":
+            # a figure shows what the viewer shows: a layer from a file with no step
+            # at this time is left out there, so it is left out here
+            layers = _layers.drop_unmatched(self, self.layer_stack(layers, var), time)
         return self._render(var, time, level, kind, extent, st.figsize, st.dpi,
-                            cmap, vmin, vmax, lon, lat, hov, None, layers, colour, sec)
+                            cmap, vmin, vmax, lon, lat, hov, None, layers, colour, sec,
+                            line=line)
 
     def gif(self, var, level, extent, cmap, vmin, vmax, nx=None, ny=None, fps=8,
             kind="map", lon=None, lat=None, hov=None, layers=None,
-            colour=None, sec=None) -> bytes:
+            colour=None, sec=None, line=None) -> bytes:
         """Every timestep as one animated GIF, drawn the way the screen is.
 
         The fast map re-containers its own palette frames, as `Viewer.gif`
@@ -2725,6 +3146,223 @@ class GenericViewer:
                        duration=max(20, int(1000 / max(fps, 1))), loop=0,
                        disposal=2, **transparency)
         return buf.getvalue()
+
+    def netcdf_variables(self, names, time, level, extent, steps=None,
+                         folder=None) -> Path:
+        """The numbers behind the map for several variables at once, written to a
+        netCDF file whose path is returned (the caller serves it and deletes it).
+
+        The grid's own cells whose centres are in `extent` (as `netcdf` gives
+        them), for each of `names` -- fields of the file and saved variables --
+        at step `time`, or at every step of `steps`: "all", or a range `a:b` of
+        step numbers (end left out; negative counts from the end). The variables
+        share the cells' latitude and longitude, and the time axis when there are
+        steps; a saved variable carries its expression as an attribute.
+
+        Written in blocks of steps along an unlimited time axis, each read and
+        written under the netCDF lock, so memory is about one block
+        (EXPORT_CHUNK_BYTES) however long the run, and what grows is the file, in
+        `folder` (default NCVISTA_EXPORT_DIR, else the temporary folder, which
+        TMPDIR sets). Refused when the file would not fit the free space there
+        (or NCVISTA_EXPORT_MAX_GB, when set). Raises ValueError."""
+        import os
+        import shutil
+        import tempfile
+
+        import netCDF4
+
+        names = [n.strip() for n in names if n and n.strip()]
+        if not names:
+            raise ValueError("vars is needed: names of fields or saved variables, "
+                             "separated by commas")
+        known = self._spatial_vars()
+        picked = []
+        for n in names:
+            real = n if n in self._saved else _derive.resolve(n, known)
+            if real is None:
+                have = ", ".join([*known, *self._saved])
+                raise ValueError(f"vars: {n!r} is not a map variable of this file or a "
+                                 f"saved variable; one of {have}")
+            if real not in picked:
+                picked.append(real)
+        every = len(self._steps)
+        if steps in (None, ""):
+            chosen = [int(time)]
+        elif str(steps).lower() == "all":
+            chosen = list(range(every))
+        else:
+            m = re.fullmatch(r"\s*(-?\d*)\s*:\s*(-?\d*)\s*", str(steps))
+            if not m:
+                raise ValueError(f"steps={steps!r}: `all`, or a range a:b of step "
+                                 f"numbers (end left out; negative counts from the "
+                                 f"end), e.g. 0:24")
+            chosen = list(range(every))[slice(int(m[1]) if m[1] else None,
+                                               int(m[2]) if m[2] else None)]
+            if not chosen:
+                raise ValueError(f"steps={steps!r} holds no step: this run has "
+                                 f"{every} (0 to {every - 1})")
+        for step in chosen:
+            if not -every <= step < every:
+                raise ValueError(f"time={step} out of range ({every} steps)")
+        stacked = steps not in (None, "")
+        self._check_box(extent)
+        # the first step of each variable: its type, coordinates and attributes
+        firsts = [self._map_cells(n, chosen[0], level, extent)
+                  .transpose(self.lat_dim, self.lon_dim) for n in picked]
+        ny, nx = firsts[0].shape
+        itemsizes = [max(4, f.dtype.itemsize) for f in firsts]
+        total = ny * nx * len(chosen) * sum(itemsizes)
+        where = Path(folder or os.environ.get("NCVISTA_EXPORT_DIR")
+                     or tempfile.gettempdir())
+        where.mkdir(parents=True, exist_ok=True)
+        room = shutil.disk_usage(where).free
+        cap = float(os.environ.get("NCVISTA_EXPORT_MAX_GB") or 0) * 2**30
+        if total > room * 0.9 or (cap and total > cap):
+            limit = f"the free space in {where} ({room / 2**30:.1f} GB)" \
+                if total > room * 0.9 else f"NCVISTA_EXPORT_MAX_GB ({cap / 2**30:.0f})"
+            raise ValueError(
+                f"this export is up to {total / 2**30:.1f} GB ({len(picked)} variable(s) "
+                f"x {len(chosen)} step(s) x {ny * nx:,} cells; the file is compressed, "
+                f"so usually less), over {limit}: pick fewer variables, a range of "
+                f"steps (steps=a:b) or a smaller extent, or set NCVISTA_EXPORT_DIR to a "
+                f"disk with room")
+        per = max(1, EXPORT_CHUNK_BYTES // max(1, ny * nx * sum(itemsizes)))
+        tname = self.time_name or "step"
+        handle, tmp = tempfile.mkstemp(prefix="ncvista-export-", suffix=".nc", dir=where)
+        os.close(handle)
+        path = Path(tmp)
+        try:
+            with self._lock:
+                nc = netCDF4.Dataset(path, "w", format="NETCDF4")
+            try:
+                self._export_header(nc, picked, firsts, stacked, tname, ny, nx,
+                                    chosen, extent)
+                for c0 in range(0, len(chosen), per):
+                    ids = chosen[c0:c0 + per]
+                    when = []
+                    for k, name in enumerate(picked):
+                        # one block of steps of one variable, filled step by step
+                        block = np.empty((len(ids), ny, nx), dtype=firsts[k].dtype)
+                        for i, step in enumerate(ids):
+                            g = firsts[k] if (c0 == 0 and i == 0) else \
+                                self._map_cells(name, step, level, extent) \
+                                .transpose(self.lat_dim, self.lon_dim)
+                            block[i] = g.values
+                            if k == 0:
+                                when.append(
+                                    g.coords[self.time_name].values
+                                    if self.time_name and self.time_name in g.coords
+                                    else None)
+                        with self._lock:
+                            var = nc.variables[re.sub(r"\W+", "_", name).strip("_")
+                                               or "field"]
+                            if stacked:
+                                var[c0:c0 + len(ids), :, :] = block
+                            else:
+                                var[:, :] = block[0]
+                    if stacked:
+                        with self._lock:
+                            self._export_times(nc, tname, c0, ids, when)
+                    del block
+            finally:
+                with self._lock:
+                    nc.close()
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        return path
+
+    def _export_header(self, nc, picked, firsts, stacked, tname, ny, nx, chosen,
+                       extent) -> None:
+        """The dimensions, coordinates and variables of an export, and its attributes."""
+        with self._lock:
+            nc.createDimension(self.lat_dim, ny)
+            nc.createDimension(self.lon_dim, nx)
+            if stacked:
+                nc.createDimension(tname, None)
+            first = firsts[0]
+            for axis, dim in ((self.lat_name, self.lat_dim), (self.lon_name, self.lon_dim)):
+                v = nc.createVariable(axis, "f8", (dim,))
+                v[:] = np.asarray(first[axis].values, dtype=np.float64)
+                v.setncatts({k: str(a) for k, a in first[axis].attrs.items()
+                             if k not in ("_FillValue", "missing_value")})
+            if stacked:
+                numeric = False
+                if self.time_name and self.time_name in first.coords:
+                    numeric = np.issubdtype(
+                        np.asarray(first.coords[self.time_name].values).dtype,
+                        np.datetime64)
+                tv = nc.createVariable(tname, "f8" if numeric else "i8", (tname,))
+                if numeric:
+                    t0 = np.asarray(first.coords[self.time_name].values)
+                    tv.units = f"hours since {str(np.datetime_as_string(t0, unit='s'))}"
+                    tv.calendar = "proleptic_gregorian"
+                    tv.long_name = "time"
+                else:
+                    tv.long_name = "step number of the run"
+            written = {self.lat_name, self.lon_name} | ({tname} if stacked else set())
+            labels = []
+            for k, name in enumerate(picked):
+                f = firsts[k]
+                label = re.sub(r"\W+", "_", name).strip("_") or "field"
+                fill = np.nan if f.dtype.kind == "f" else None
+                dims = (tname, self.lat_dim, self.lon_dim) if stacked \
+                    else (self.lat_dim, self.lon_dim)
+                var = nc.createVariable(
+                    label, f.dtype if f.dtype.kind == "f" else "f8", dims, zlib=True,
+                    complevel=1, fill_value=fill,
+                    chunksizes=(1, ny, nx) if stacked else None)
+                labels.append(label)
+                # whole chunks are written once, so a cache only holds memory
+                var.set_var_chunk_cache(size=1 << 20, nelems=521, preemption=0.75)
+                attrs = {k2: v2 for k2, v2 in f.attrs.items()
+                         if k2 not in ("_FillValue", "missing_value")}
+                if name in self._saved:
+                    attrs.update(expression=self._saved[name],
+                                 history=f"ncvista saved variable {name} = "
+                                         f"{self._saved[name]} (session only)")
+                var.setncatts({k2: v2 if isinstance(v2, (int, float, str))
+                               else str(v2) for k2, v2 in attrs.items()})
+                # the scalar coordinates the step and level leave behind, once
+                names_ = [c for c in f.coords if f.coords[c].ndim == 0 and c not in written]
+                for c in names_:
+                    if stacked and c == self.time_name:
+                        continue
+                    val = np.asarray(f.coords[c].values)
+                    if np.issubdtype(val.dtype, np.datetime64):
+                        sv = nc.createVariable(c, "f8", ())
+                        sv.units = "hours since 1970-01-01 00:00:00"
+                        sv[()] = (val - np.datetime64(0, "s")) / np.timedelta64(1, "h")
+                    elif val.dtype.kind in "iuf":
+                        sv = nc.createVariable(c, val.dtype, ())
+                        sv[()] = val
+                    else:
+                        sv = nc.createVariable(c, str, ())
+                        sv[()] = str(val)
+                    sv.setncatts({k2: str(v2) for k2, v2 in f.coords[c].attrs.items()
+                                  if k2 not in ("_FillValue", "missing_value")})
+                    written.add(c)
+            # the step and level each variable was cut at are coordinates, not data
+            scalars = " ".join(sorted(c for c in written if c in nc.variables
+                                      and nc.variables[c].ndim == 0))
+            if scalars:
+                for label in labels:
+                    nc.variables[label].coordinates = scalars
+            nc.source = ", ".join(f.name for f in self.files[:20]) + \
+                (" ..." if len(self.files) > 20 else "")
+            nc.history = f"ncvista netCDF export of {', '.join(picked)}"
+
+    def _export_times(self, nc, tname, c0, ids, when) -> None:
+        """The time coordinate of the steps just written (hours since the first, or
+        the run's step numbers), caller holding the lock."""
+        tv = nc.variables[tname]
+        if tv.dtype.kind == "f":
+            base = np.datetime64(tv.units.split("since", 1)[1].strip().replace(" ", "T"))
+            vals = [(np.asarray(w, dtype="datetime64[ns]") - base) / np.timedelta64(1, "h")
+                    for w in when]
+            tv[c0:c0 + len(ids)] = np.asarray(vals, dtype=np.float64)
+        else:
+            tv[c0:c0 + len(ids)] = np.asarray(ids, dtype=np.int64)
 
     def netcdf(self, var, time, level, extent, nx=None, ny=None, kind=None,
                lon=None, lat=None, hov=None, layers=None, colour=None,

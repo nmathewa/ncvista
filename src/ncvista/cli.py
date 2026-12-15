@@ -101,12 +101,26 @@ def _ncview_startup(given: dict) -> str:
     return "\n".join(lines)
 
 
+def _root_for(given, first) -> Path:
+    """The folder the page may open files from: `--root`, else where vista was
+    started if the file is under it, else the file's own folder."""
+    if given:
+        root = Path(given).expanduser().resolve()
+        if not root.is_dir():
+            raise SystemExit(f"vista: --root {given!r} is not a folder")
+        return root
+    here = Path.cwd().resolve()
+    first = Path(first).resolve()
+    return here if here == first or here in first.parents else first.parent
+
+
 def _view(args) -> int:
     """Serve the viewer for the files: the steps are counted in the
     background, so a long run starts at once."""
     from ._base import script
     from ._base.dashboard import Source, serve
     from ._base.viewer import PAGE, _handler
+    from .browse import Session
     from .viewer import GenericViewer
 
     startup = _ncview_startup(args.ncview)
@@ -127,7 +141,8 @@ def _view(args) -> int:
                    else f"{gv.steps} step{'s' if gv.steps != 1 else ''}")
         detail = (f"{gv.title} · {gv.nx}x{gv.ny} grid · {n_files} "
                   f"file{'s' if n_files != 1 else ''} · {counted}")
-    source = Source("run", "data", detail, _handler(gv, PAGE))
+    session = Session(gv, _root_for(args.root, gv.path))
+    source = Source("run", "data", detail, _handler(session, PAGE))
     serve([source], port=DEFAULT_PORT if args.port is None else args.port,
           host=args.host, open_browser=args.browser,
           strict_port=args.port is not None,   # the default wanders if busy
@@ -330,6 +345,9 @@ def _parser(command: str) -> argparse.ArgumentParser:
                         "tunnel from the login node can reach it")
     p.add_argument("--browser", action="store_true",
                    help="also try to open a browser here (off by default)")
+    p.add_argument("--root", default=None, metavar="DIR",
+                   help="the folder the page may open files from (default: the folder "
+                        "vista was started in, or the file's own if it is not under it)")
     p.add_argument("--no-token", action="store_true",
                    help="serve without the access token in the address")
     p.set_defaults(func=_view)

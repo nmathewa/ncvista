@@ -257,6 +257,27 @@ LAYER_KINDS: dict[str, dict] = {
                     "resolution": {"type": "choice", "default": "auto",
                                    "choices": _RESOLUTIONS}},
     },
+    "text": {
+        "label": "text", "group": "feature", "needs": [],
+        "options": {"text": {"type": "str", "default": "{time}",
+                             "help": "words to write; {local_time} {time} {date} {utc} "
+                                     "{lon} {lat} and {lon_min} {lon_max} {lat_min} "
+                                     "{lat_max} are filled in from the step and the view"},
+                    "x": {"type": "float", "default": 0.02, "min": 0.0, "max": 1.0,
+                          "help": "across the map: 0 left edge, 1 right edge"},
+                    "y": {"type": "float", "default": 0.96, "min": 0.0, "max": 1.0,
+                          "help": "up the map: 0 bottom edge, 1 top edge"},
+                    "ha": {"type": "choice", "default": "left",
+                           "choices": ["left", "center", "right"]},
+                    "va": {"type": "choice", "default": "top",
+                           "choices": ["top", "center", "bottom"]},
+                    "fontsize": {"type": "float", "default": 12.0, "min": 1.0},
+                    "color": {"type": "color", "default": "black"},
+                    "weight": {"type": "choice", "default": "normal",
+                               "choices": ["normal", "bold"]},
+                    "background": {"type": "color", "default": None,
+                                   "help": "fill behind the words, e.g. white"}},
+    },
     "gridlines": {
         "label": "gridlines", "group": "feature", "needs": [],
         "options": {"labels": {"type": "bool", "default": True},
@@ -299,7 +320,9 @@ FIGURE_OPTIONS = {
     "central_latitude": {"type": "float", "default": None,
                          "help": "Orthographic and LambertConformal"},
     "extent": {"type": "choice", "default": "view", "choices": ["view", "global"]},
-    "title": {"type": "str", "default": None, "help": "empty writes one"},
+    "title": {"type": "str", "default": None,
+              "help": "empty writes one; {local_time} {time} {date} {utc} {lon} {lat} "
+                      "are filled in, as in a text layer"},
     "subtitle": {"type": "str", "default": None},
     "footnote_left": {"type": "str", "default": None, "help": "e.g. the data source"},
     "footnote_right": {"type": "str", "default": None, "help": "e.g. the run or units"},
@@ -386,8 +409,8 @@ def _coerce(name: str, spec: dict, value, where: str):
             return text
         if kind == "cmap":
             if not palettes.known(text):
-                raise ValueError(f"{where}{name}={text!r} is not a known colormap "
-                                 f"(matplotlib, cmo.*, ferret.* or grads.*)")
+                raise ValueError(f"{where}{name}={text!r} is not a known colormap; "
+                                 f"by use, {palettes.choices()}")
             return text
         if kind == "color":
             from matplotlib.colors import is_color_like
@@ -511,13 +534,19 @@ def _clean_options(given, table: dict, where: str, extra: bool = False) -> dict:
     return out
 
 
-def clean(stack, spatial_vars, level_counts: dict[str, int], derived=None) -> dict:
+def clean(stack, spatial_vars, level_counts: dict[str, int], derived=None,
+          datasets=None) -> dict:
     """A validated copy of a stack, or ValueError naming what is wrong.
 
     `spatial_vars` are the variables a layer may draw; `level_counts` gives
     each one's level-axis length, so a pinned level is checked up front rather
     than failing deep inside a read. `derived`, where the viewer can draw an
     expression of fields as a layer, says whether a name is one.
+
+    `datasets`, where more than one file is open, takes the id a layer names in
+    `file` and answers (its spatial variables, its level counts, its `derived`),
+    or raises ValueError saying which ids are open. A layer with no `file` is
+    checked against the first three arguments, exactly as before.
     """
     if isinstance(stack, (str, bytes)):
         if len(stack) > 64_000:
@@ -537,7 +566,7 @@ def clean(stack, spatial_vars, level_counts: dict[str, int], derived=None) -> di
     figure = _clean_options(stack.get("figure") or {}, FIGURE_OPTIONS, "figure: ")
     out = Stack(figure=figure, layers=[])
     allowed_keys = {"kind", "visible", "opacity", "level", "var", "u", "v", "options",
-                    "name", "id"}
+                    "name", "id", "file"}
     for i, layer in enumerate(stack["layers"]):
         where = f"layer {i + 1}: "
         if not isinstance(layer, dict):
@@ -564,12 +593,28 @@ def clean(stack, spatial_vars, level_counts: dict[str, int], derived=None) -> di
         _check_colour_options(clean_layer["options"], where)
         if kind in ("contour", "contourf"):
             _check_contour_options(clean_layer["options"], where)
+        spatial, counts, derive = spatial_vars, level_counts, derived
+        ident = layer.get("file")
+        if ident not in (None, ""):
+            if not spec["needs"]:
+                raise ValueError(f"{where}file applies to a layer that draws a field, "
+                                 f"not to {kind}")
+            if not isinstance(ident, str):
+                raise ValueError(f"{where}file is the id of an open file")
+            if datasets is None:
+                raise ValueError(f"{where}file {ident!r}: only one file is open")
+            try:
+                spatial, counts, derive, *named = datasets(ident)
+            except ValueError as exc:
+                raise ValueError(f"{where}{exc}") from None
+            clean_layer["file"] = named[0] if named else ident     # a number is its id
         for need in spec["needs"]:
             name = layer.get(need)
-            if name not in spatial_vars and not (
-                    derived and isinstance(name, str) and derived(name)):
-                raise ValueError(f"{where}{need}={name!r} is not a map variable of this "
-                                 f"file; one of {sorted(spatial_vars)}")
+            if name not in spatial and not (
+                    derive and isinstance(name, str) and derive(name)):
+                raise ValueError(f"{where}{need}={name!r} is not a map variable of "
+                                 f"{'file ' + repr(ident) if ident else 'this file'}"
+                                 f"; one of {sorted(spatial)}")
             clean_layer[need] = name
         level = layer.get("level", "follow")
         if level in (None, "", "follow"):
@@ -577,9 +622,9 @@ def clean(stack, spatial_vars, level_counts: dict[str, int], derived=None) -> di
         else:
             idx = _coerce("level", {"type": "int", "min": 0}, level, where)
             for need in spec["needs"]:
-                n = level_counts.get(clean_layer[need])
+                n = counts.get(clean_layer[need])
                 if n is None:            # an expression: its fields' levels
-                    n = max((level_counts.get(w, 1) for w in re.findall(
+                    n = max((counts.get(w, 1) for w in re.findall(
                         r"[A-Za-z_]\w*", clean_layer[need])), default=1)
                 if idx >= n:
                     raise ValueError(f"{where}level {idx} is out of range for "
@@ -634,6 +679,9 @@ def bind(stack, spatial_vars, level_counts: dict[str, int],
             out["layers"].append(layer)            # clean says what is wrong with it
             continue
         layer = dict(layer)
+        if layer.get("file"):                      # a field of another open file
+            out["layers"].append(layer)
+            continue
         for need in LAYER_KINDS.get(layer.get("kind"), {}).get("needs", []):
             name = layer.get(need)
             if not isinstance(name, str):
@@ -779,13 +827,199 @@ def _option(layer: dict, name: str):
     return LAYER_KINDS[layer["kind"]]["options"][name]["default"]
 
 
+TEXT_FIELDS = ("local_time", "time", "date", "utc", "lon", "lat", "lon_min", "lon_max",
+               "lat_min", "lat_max")
+
+
+def fill_text(template: str, viewer, time: int, box) -> str:
+    """`template` with its {names} filled in from the step and the view box.
+
+    `{local_time}` is mean solar time at the middle of the view: the step's time
+    taken as UTC, plus one hour per 15 degrees of longitude. A time that is not a
+    date, or a name that does not exist, is a ValueError that says what to write.
+    """
+    if "{" not in template:
+        return template
+    lon_min, lon_max, lat_min, lat_max = (float(b) for b in box)
+    lon = 0.5 * (lon_min + lon_max)
+    lon = (lon + 180.0) % 360.0 - 180.0
+    values = {"time": viewer.labels[time], "lon": f"{lon:g}",
+              "lat": f"{0.5 * (lat_min + lat_max):g}", "lon_min": f"{lon_min:g}",
+              "lon_max": f"{lon_max:g}", "lat_min": f"{lat_min:g}",
+              "lat_max": f"{lat_max:g}"}
+    if any(f"{{{k}}}" in template for k in ("local_time", "date", "utc")):
+        import pandas as pd
+
+        try:
+            when = pd.Timestamp(viewer.labels[time])
+        except (ValueError, TypeError):
+            raise ValueError(f"the step is labelled {viewer.labels[time]!r}, which is not "
+                             f"a date, so {{local_time}}, {{date}} and {{utc}} cannot be "
+                             f"filled in; use {{time}}") from None
+        local = when + pd.Timedelta(hours=lon / 15.0)
+        values.update(local_time=local.strftime("%H:%M"), date=when.strftime("%Y-%m-%d"),
+                      utc=when.strftime("%H:%M"))
+    try:
+        return template.format_map(values)
+    except KeyError as exc:
+        raise ValueError(f"{{{exc.args[0]}}} is not a name text can use; the names are "
+                         f"{', '.join(TEXT_FIELDS)}") from None
+    except (ValueError, IndexError):
+        raise ValueError("text has a stray brace; write {{ and }} for a brace itself, "
+                         "and only the names " + ", ".join(TEXT_FIELDS)) from None
+
+
+def _extent_of(own, fig_opts: dict, extent, data_extent):
+    """The crop for a layer read from another file: the same window, in that file's
+    own longitude convention (0..360 or -180..180)."""
+    lo = float(own.lon.min())
+    if tuple(data_extent)[1] - tuple(data_extent)[0] >= 359.0:
+        return (lo, lo + 360.0, -90.0, 90.0) if own.cyclic else own.home
+    return data_extent
+
+
 def _level_of(layer: dict, level: int) -> int:
     return level if layer["level"] is None else layer["level"]
+
+
+def _stamps(viewer):
+    """The step labels of a file as times (NaT where a label is not a date), made
+    once for as long as the file's steps number the same."""
+    import pandas as pd
+
+    labels = list(viewer.labels)
+    cached = viewer.__dict__.get("_stamp_cache")
+    if cached is None or cached[0] != len(labels):
+        cached = (len(labels), pd.to_datetime(pd.Series(labels, dtype=object),
+                                              errors="coerce", format="mixed"))
+        viewer.__dict__["_stamp_cache"] = cached
+    return cached[1]
+
+
+def _time_in(other, viewer, time: int, ident: str) -> int:
+    """The step of `other` at exactly the time of step `time` of `viewer`.
+
+    Exact on purpose: a field a half-step away is not the same moment, and a map
+    that silently pairs them is wrong where a refusal is merely inconvenient. A
+    file with one step and no date in its label (a static field) is used as it is.
+    """
+    want = viewer.labels[time]
+    mine = _stamps(viewer)[time]
+    labels = list(other.labels)
+    theirs = _stamps(other)
+    if not mine != mine:                              # a date: compare as times
+        hits = [i for i in range(len(labels)) if theirs[i] == mine]
+    else:
+        hits = [i for i, lab in enumerate(labels) if lab == want]
+    if hits:
+        return hits[0]
+    if len(labels) == 1 and theirs[0] != theirs[0]:
+        return 0
+    near = ""
+    if not mine != mine:
+        gaps = sorted((abs((theirs[i] - mine).total_seconds()), labels[i])
+                      for i in range(len(labels)) if theirs[i] == theirs[i])
+        near = "; its nearest steps are " + ", ".join(lab for _, lab in gaps[:3])
+    raise ValueError(f"file {ident!r} has no step at {want}{near}. Layers from another "
+                     f"file are matched on the exact time: pick a step both files have, "
+                     f"or leave that layer out")
+
+
+def drop_unmatched(viewer, stack, time: int):
+    """`stack` with the layers left out whose file has no step at this time.
+
+    What an export does so that it shows what the viewer shows: the page leaves
+    such a layer out, and so does the figure, without a word. A stack none of whose
+    drawn data layers can be matched is given back unchanged, so drawing it says
+    why. Reads and scripts do not call this; they refuse, naming the nearest steps.
+    """
+    layers = stack["layers"]
+    if not any(layer.get("file") for layer in layers):
+        return stack
+    gone = []
+    for i, layer in enumerate(layers):
+        if layer.get("file") and layer.get("visible", True):
+            try:
+                _owner(viewer, layer, time, 0)
+            except ValueError as exc:
+                if "has no step at" in str(exc):
+                    gone.append(i)
+    if not gone:
+        return stack
+    data = [i for i, layer in enumerate(layers) if layer.get("visible", True)
+            and LAYER_KINDS[layer["kind"]]["group"] in ("field", "vector")]
+    if data and all(i in gone for i in data):
+        return stack
+    out = Stack(stack)
+    out["layers"] = [{**layer, "visible": False} if i in gone else layer
+                     for i, layer in enumerate(layers)]
+    return out
+
+
+def _level_in(other, viewer, layer: dict, level: int, ident: str) -> tuple[int, str]:
+    """The level of `other` that `level` of `viewer` means: the same value of the
+    same-named level axis, else (no such axis in `viewer`) the same index, said so."""
+    name = layer.get("var") or layer.get("u")
+    try:
+        da = other.ds[name]
+    except KeyError:
+        return level, ""                              # an expression: by index
+    dims = other._stack_dims(da)
+    if not dims:
+        return 0, ""
+    dim = dims[0]
+    n = int(da.sizes[dim])
+    try:
+        mine = viewer.ds[dim].values
+        value = mine[level]
+        theirs = np.asarray(other.ds[dim].values)
+        number = np.issubdtype(theirs.dtype, np.number) and np.issubdtype(
+            np.asarray(mine).dtype, np.number)
+    except (KeyError, IndexError):
+        mine = None
+    if mine is not None and number:
+        hits = np.nonzero(np.isclose(theirs.astype(float), float(value)))[0]
+        if not hits.size:
+            raise ValueError(f"file {ident!r} has no {dim} {value:g} (it has "
+                             f"{', '.join(f'{x:g}' for x in theirs[:8])}"
+                             f"{'...' if theirs.size > 8 else ''}); give the layer "
+                             f"its own level")
+        return int(hits[0]), ""
+    if level >= n:
+        raise ValueError(f"file {ident!r} has {n} level(s) on {dim}; level {level} "
+                         f"is out of range there")
+    return level, " (level by index)"
+
+
+def _owner(viewer, layer: dict, time: int, level: int):
+    """(the viewer a layer's field is read from, its step, its level, a note).
+
+    A layer without `file` is the plain case and gives its arguments back. One
+    that names a file is read from that file's own viewer, at the step of that
+    file with exactly the time of this one, and -- unless the layer pins its own
+    level -- at the level of that file with the same value as this one's.
+    """
+    ident = layer.get("file")
+    if not ident:
+        return viewer, time, level, ""
+    lookup = getattr(viewer, "dataset", None)
+    if lookup is None:
+        raise ValueError(f"file {ident!r}: only one file is open")
+    other = lookup(ident)
+    if other is viewer or other.ident == getattr(viewer, "ident", None):
+        return viewer, time, level, ""
+    note = ""
+    if layer.get("level") is None:
+        level, note = _level_in(other, viewer, layer, level, ident)
+    return other, _time_in(other, viewer, time, ident), level, note
 
 
 def layer_data(viewer, layer: dict, time: int, level: int, extent):
     """The data one layer draws, cropped to the view: a DataArray for a field,
     (u, v) for a vector layer, None for a map feature."""
+    if layer.get("file"):
+        viewer, time, level, _ = _owner(viewer, layer, time, level)
+        layer = {k: v for k, v in layer.items() if k != "file"}
     lvl = _level_of(layer, level)
     group = LAYER_KINDS[layer["kind"]]["group"]
     if group == "field":
@@ -965,7 +1199,9 @@ def _source(viewer, name: str):
     try:
         return viewer.ds[name], True
     except KeyError:
-        for word in re.findall(r"[A-Za-z_]\w*", name):
+        # a saved variable stands for its expression: its first field is the stand-in
+        expr = getattr(viewer, "_saved", {}).get(name, name)
+        for word in re.findall(r"[A-Za-z_]\w*", expr):
             try:
                 return viewer.ds[word], False
             except KeyError:
@@ -1047,10 +1283,17 @@ def _speed_units(viewer, name: str) -> str:
     return str(source.attrs.get("units", "")) if own else ""
 
 
-def draw(viewer, fig, stack: dict, time: int, level: int, extent):
-    """Draw a cleaned stack onto `fig`, bottom layer first. Returns the axes."""
+def draw(viewer, fig, stack: dict, time: int, level: int, extent, only=None, pos=None):
+    """Draw a cleaned stack onto `fig`, bottom layer first. Returns the axes.
+
+    `only` (the place among the visible layers) draws that one layer alone and
+    bare -- no frame, colorbar, title -- on axes at `pos`, a figure-fraction box
+    taken from a whole drawing of the same stack: its picture lies exactly over
+    the whole figure's, so the browser can stack the layers itself. `only="chrome"`
+    is the rest: the frame, colorbars and title, every layer opaque and left out of
+    the picture; its axes' `get_position()` is the `pos` the layers are drawn at."""
     try:
-        return _draw(viewer, fig, stack, time, level, extent)
+        return _draw(viewer, fig, stack, time, level, extent, only, pos)
     except (TypeError, AttributeError) as exc:
         passed = sorted({name for layer in stack["layers"]
                          for name in layer["options"].get("mpl", {})})
@@ -1061,13 +1304,17 @@ def draw(viewer, fig, stack: dict, time: int, level: int, extent):
                          f"{exc}") from None
 
 
-def _draw(viewer, fig, stack: dict, time: int, level: int, extent):
+def _draw(viewer, fig, stack: dict, time: int, level: int, extent, only=None, pos=None):
     import cartopy.crs as ccrs
     import cartopy.feature as cfeature
     import matplotlib.ticker as mticker
 
     fig_opts = stack["figure"]
     layers = [layer for layer in stack["layers"] if layer["visible"]]
+    if only == "chrome":
+        layers = [{**layer, "opacity": 1} for layer in layers]
+    elif only is not None:
+        layers = [layers[only]]
     box = (float(extent[0]), float(extent[1]),
            max(-90.0, float(extent[2])), min(90.0, float(extent[3])))
     if fig_opts.get("projection") == "auto":
@@ -1079,7 +1326,10 @@ def _draw(viewer, fig, stack: dict, time: int, level: int, extent):
     data_central = proj.proj4_params.get("lon_0", 0.0) if plate else 0.0
     data_crs = ccrs.PlateCarree(central_longitude=data_central)
 
-    ax = fig.add_subplot(projection=proj)
+    if pos is not None:
+        ax = fig.add_axes(pos, projection=proj)
+    else:
+        ax = fig.add_subplot(projection=proj)
     colorbars = []
     described = []
     look = LOOKS[fig_opts.get("look") or "matplotlib"]
@@ -1096,7 +1346,18 @@ def _draw(viewer, fig, stack: dict, time: int, level: int, extent):
     data_extent = (lo, lo + 360.0, -90.0, 90.0) if whole and viewer.cyclic else (
         viewer.home if whole else extent)
 
+    tagged, was_set = 0, False
+
+    def tag_colorbars():
+        # which of the colorbars a layer added it was asked for by name
+        nonlocal tagged
+        for entry in colorbars[tagged:]:
+            entry["asked"] = was_set
+        tagged = len(colorbars)
+
     for index, layer in enumerate(layers):
+        tag_colorbars()
+        was_set = "colorbar" in layer["options"]
         z = 10 + 10 * index
         alpha = layer["opacity"]
         kind, spec = layer["kind"], LAYER_KINDS[layer["kind"]]
@@ -1104,16 +1365,31 @@ def _draw(viewer, fig, stack: dict, time: int, level: int, extent):
         more = layer["options"].get("mpl", {})   # matplotlib's own, passed on
         lvl = _level_of(layer, level)
 
+        own, own_time, own_level, _note = _owner(viewer, layer, time, level)
+        tag = f"{layer['file']}:" if layer.get("file") and own is not viewer else ""
+        if own is not viewer:
+            lvl = _level_of(layer, own_level)
+
         if spec["group"] == "field":
-            da = layer_data(viewer, layer, time, level, data_extent)
-            shifted = _in_frame(viewer, da, data_central)
+            da = layer_data(viewer, layer, time, level, data_extent if own is viewer
+                            else _extent_of(own, fig_opts, extent, data_extent))
+            shifted = _in_frame(own, da, data_central)
             if kind == "gridvalues":
-                _grid_values(ax, viewer, da, shifted, opts, data_crs, alpha, z)
-                described.append(f"{spec['label']} {layer['var']}"
-                                 + _level_text(viewer, layer["var"], lvl))
+                _grid_values(ax, own, da, shifted, opts, data_crs, alpha, z)
+                described.append(f"{spec['label']} {tag}{layer['var']}"
+                                 + _level_text(own, layer["var"], lvl))
                 continue
-            common = dict(ax=ax, x=viewer.lon_name, y=viewer.lat_name, transform=data_crs,
+            common = dict(ax=ax, x=own.lon_name, y=own.lat_name, transform=data_crs,
                           add_colorbar=False, add_labels=False, alpha=alpha, zorder=z)
+            if only == "chrome":
+                # all the frame wants of a field is what its colorbar is made
+                # from (levels, norm, colours): drawn on plain axes off the page,
+                # where cartopy does not project every cell's polygon first --
+                # that took 6 s of a contourf's 6 s on a 0.25 degree grid
+                from matplotlib.figure import Figure
+                common.update(ax=Figure().subplots(), transform=None)
+                common.pop("transform")
+                common.pop("zorder")
             if kind == "contour":
                 levels = _levels_of(shifted.values, opts)
                 kw = dict(levels=levels, linewidths=opts["linewidths"],
@@ -1133,13 +1409,13 @@ def _draw(viewer, fig, stack: dict, time: int, level: int, extent):
                 # leaves matplotlib to choose them, and which line is the Nth
                 # can only be answered once they exist
                 heavy = _emphasise(artist, opts, "cmap" in kw)
-                if opts["labels"]:
+                if opts["labels"] and only != "chrome":
                     ax.clabel(artist, levels=_labelled(artist, opts, heavy),
                               fmt=opts["label_fmt"],
                               fontsize=opts["label_fontsize"], inline=True)
                 if opts["colorbar"] and "cmap" in kw:
                     colorbars.append({"artist": artist, "extend": "neither",
-                                      "label": _field_label(viewer, layer, da, lvl)})
+                                      "label": _field_label(own, layer, da, lvl)})
             else:
                 cmap = palette(layer, opts)
                 if opts.get("bands"):
@@ -1175,19 +1451,20 @@ def _draw(viewer, fig, stack: dict, time: int, level: int, extent):
                         under=cmap.get_under(), over=cmap.get_over(), bad=cmap.get_bad()))
                 if opts["colorbar"]:
                     colorbars.append({"artist": artist, "extend": opts["extend"],
-                                      "label": _field_label(viewer, layer, da, lvl),
+                                      "label": _field_label(own, layer, da, lvl),
                                       "format": opts["colorbar_format"],
                                       "ticks": opts["colorbar_ticks"]})
-            described.append(f"{spec['label']} {layer['var']}"
-                             + _level_text(viewer, layer["var"], lvl))
+            described.append(f"{spec['label']} {tag}{layer['var']}"
+                             + _level_text(own, layer["var"], lvl))
 
         elif spec["group"] == "vector":
-            u, v = layer_data(viewer, layer, time, level, data_extent)
-            u, v = _in_frame(viewer, u, data_central), _in_frame(viewer, v, data_central)
-            lon = np.asarray(u[viewer.lon_name].values, float)
-            lat = np.asarray(u[viewer.lat_name].values, float)
-            uu = np.asarray(u.transpose(viewer.lat_dim, viewer.lon_dim).values, float)
-            vv = np.asarray(v.transpose(viewer.lat_dim, viewer.lon_dim).values, float)
+            u, v = layer_data(viewer, layer, time, level, data_extent if own is viewer
+                              else _extent_of(own, fig_opts, extent, data_extent))
+            u, v = _in_frame(own, u, data_central), _in_frame(own, v, data_central)
+            lon = np.asarray(u[own.lon_name].values, float)
+            lat = np.asarray(u[own.lat_name].values, float)
+            uu = np.asarray(u.transpose(own.lat_dim, own.lon_dim).values, float)
+            vv = np.asarray(v.transpose(own.lat_dim, own.lon_dim).values, float)
             if kind == "streamplot":
                 # integration cost grows with the input grid, not the seed count:
                 # a 361x720 field took ~6 s on its own. One stride on both axes
@@ -1208,7 +1485,7 @@ def _draw(viewer, fig, stack: dict, time: int, level: int, extent):
                 artist.lines.set_alpha(alpha)
                 artist.arrows.set_alpha(alpha)
                 if opts["colorize"] and opts["colorbar"]:
-                    units = _speed_units(viewer, layer["u"])
+                    units = _speed_units(own, layer["u"])
                     colorbars.append({"artist": artist.lines, "extend": "neither",
                                       "label": f"speed [{units}]"})
             else:
@@ -1251,9 +1528,18 @@ def _draw(viewer, fig, stack: dict, time: int, level: int, extent):
                     ax.barbs(X, Y, U, V, **{**dict(
                         transform=data_crs, color=opts["color"], length=opts["length"],
                         linewidth=opts["linewidth"], alpha=alpha, zorder=z), **more})
-            described.append(f"{spec['label']} {layer['u']}/{layer['v']}"
+            described.append(f"{spec['label']} {tag}{layer['u']}/{layer['v']}"
                              + _level_text(viewer, layer["u"], lvl))
 
+        elif kind == "text":
+            words = fill_text(opts["text"], viewer, time, box)
+            label = ax.text(opts["x"], opts["y"], words,
+                            transform=ax.transAxes, ha=opts["ha"], va=opts["va"],
+                            fontsize=opts["fontsize"], color=opts["color"],
+                            fontweight=opts["weight"], alpha=alpha, zorder=z)
+            if opts["background"]:
+                label.set_bbox(dict(facecolor=opts["background"], edgecolor="none",
+                                    pad=3.0, alpha=alpha))
         elif kind == "gridlines":
             gl = ax.gridlines(draw_labels=opts["labels"], color=opts["color"],
                               linewidth=opts["linewidth"], linestyle=opts["linestyle"],
@@ -1300,26 +1586,55 @@ def _draw(viewer, fig, stack: dict, time: int, level: int, extent):
                              linewidth=opts["linewidth"])
             ax.add_feature(feature, alpha=alpha, zorder=z, **style)
 
+    tag_colorbars()
+    # a colorbar nobody asked for by name is the top layer's alone: a field drawn
+    # twice (a fill under contours) is one key, not two. `colorbar: true` on a
+    # layer still gives it its own, `false` takes it away.
+    unasked = [e for e in colorbars if not e["asked"]]
+    colorbars = [e for e in colorbars if e["asked"] or e is unasked[-1]]
     _set_extent(ax, fig_opts, box, framed, src,
                 global_view=viewer.cyclic and box[1] - box[0] >= 359.0 - 2 * _cell(viewer),
                 ccrs=ccrs)
 
+    if only is not None and only != "chrome":
+        ax.patch.set_visible(False)
+        ax.spines["geo"].set_visible(False)
+        fig.patch.set_alpha(0.0)
+        return ax
+    chrome = only == "chrome"
     style = fig_opts.get("colorbar_style") or look["colorbar_style"]
     side = fig_opts.get("colorbar") or ("right" if style == "ferret" else "bottom")
     for entry in reversed(colorbars):                      # top layer nearest the map
         _colorbar(fig, ax, entry, style, side)
 
     title = fig_opts.get("title")
-    if not title:
-        title = viewer.labels[time] + (f"\n{' · '.join(reversed(described))}"
-                                       if described else "")
+    title = fill_text(title, viewer, time, box) if title else (
+        viewer.labels[time] + (f"\n{' · '.join(reversed(described))}" if described else ""))
     if fig_opts.get("subtitle"):
-        title = f"{title}\n{fig_opts['subtitle']}"
+        title = f"{title}\n{fill_text(fig_opts['subtitle'], viewer, time, box)}"
     # a figure title, not an axes one: constrained layout reserves no room for
     # an axes title over a non-rectangular map (Lambert, Orthographic), and it
     # was placed above the top edge of the figure and cut off
     fig.suptitle(title, fontsize=10)
-    _footnotes(fig, fig_opts.get("footnote_left"), fig_opts.get("footnote_right"))
+    _footnotes(fig, *(fill_text(fig_opts[k], viewer, time, box) if fig_opts.get(k) else None
+                      for k in ("footnote_left", "footnote_right")))
+    if chrome:
+        from matplotlib.axis import Axis
+        from matplotlib.spines import Spine
+
+        # laid out with every layer in place -- gridline labels, contour labels
+        # take room -- and then held there, so the axes sit where the whole
+        # figure's would and the layers' pictures fit over them
+        fig.draw_without_rendering()
+        fig.set_layout_engine("none")
+        # cartopy draws a gridliner's lines whether or not it is visible: left in,
+        # the frame would carry the lines and labels the gridlines layer draws
+        for child in list(ax.artists):
+            if type(child).__name__ == "Gridliner":
+                child.remove()
+        for child in ax.get_children():
+            if not isinstance(child, (Axis, Spine)) and child is not ax.patch:
+                child.set_visible(False)
     return ax
 
 
@@ -1355,7 +1670,13 @@ def _colorbar(fig, ax, entry: dict, style: str, side: str):
                   extendrect=False, extendfrac="auto")
     if getattr(artist, "filled", True) is False:
         kw.pop("extend")                                    # contour lines: no ends
-    cb = fig.colorbar(artist, **kw)
+    import warnings
+
+    with warnings.catch_warnings():
+        # the frame's colorbars are made from artists drawn on plain axes off the
+        # page (see `_draw`), which matplotlib remarks on and then does as asked
+        warnings.filterwarnings("ignore", message="Adding colorbar to a different Figure")
+        cb = fig.colorbar(artist, **kw)
     if style != "matplotlib":
         cb.outline.set_linewidth(1.0)
         cb.outline.set_edgecolor("black")

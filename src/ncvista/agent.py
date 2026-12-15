@@ -63,6 +63,44 @@ ROUTES: tuple[Route, ...] = (
           returns="text/plain, or JSON with format=json"),
     Route("/api/meta", "everything the page knows about the file: variables with "
           "their levels, labels, palettes, projections, layer schema, script keys"),
+    Route("/api/files", "the folders, netCDF files and Zarr stores under the folder "
+          "this server may open (its `root`); 404 where the server cannot open files",
+          {"dir": "a folder under the root, as the `path` of an earlier listing "
+                  "(default: the root)"}),
+    Route("/api/open", "make a file or Zarr store under the root the open file; the "
+          "view is reset, so read /api/context again",
+          {"path": "a `path` from /api/files, or an absolute path under the root",
+           "add": "1 to open it beside the file on the page instead of replacing it; "
+                  "a layer then draws its fields with `file=<id>` (see /api/datasets)",
+           "as": "the id the file is known by (a letter or _, then letters, digits "
+                 "or _; default: its file name); a script writes `id.field`"},
+          ("path",)),
+    Route("/api/datasets", "the files open: number (by open order, never reused), id, "
+          "path, variables (spatial or not), "
+          "steps, first and last time, grid, and which one is on the page; `show` "
+          "is one line per file. A layer of a stack may name another with `file` (id "
+          "or number; a script writes data2.t2m or t2m[d=2]); its field is read at the "
+          "exact time of the page's step (a step the file lacks is a 400 listing "
+          "its nearest)"),
+    Route("/api/datasets/close", "close a file opened with add=1 (not the one on the "
+          "page: open another file to replace that)",
+          {"id": "an id or number from /api/datasets"}, ("id",)),
+    Route("/api/vars", "the saved variables: a name each for an expression, kept for "
+          "this session (never written to the file); /api/vars/save makes one, and it "
+          "is then a variable like the file's own: in /api/meta and the variable list, "
+          "in layers (`var`), scripts (`shade(sst_anom)`), probes, exports"),
+    Route("/api/vars/save", "save an expression of the file's fields under a name, "
+          "e.g. sst_anom = sst - sst.mean('time'); a reduction over time is built "
+          "once, on first use, and kept. A saved variable is used whole, not inside "
+          "another expression. Saving a name again replaces it",
+          {"name": "letters, digits and _ (not a variable of the file, not a word the "
+                   "expressions use)",
+           "expr": "an expression as the derive box reads it: a - b, q * 1000, "
+                   "hypot(a, b), diff(a), x.sel(month=12).mean('time')"},
+          ("name", "expr")),
+    Route("/api/vars/delete", "forget a saved variable; layers that draw it stop "
+          "drawing",
+          {"name": "a name from /api/vars"}, ("name",)),
     Route("/api/status", "whether the time axis is still being scanned, and its steps"),
     Route("/api/view", "the view the server holds, as data: change it with a script, "
           "read what it shows (step label, level value, extent), the smallest and "
@@ -89,6 +127,11 @@ ROUTES: tuple[Route, ...] = (
                    "contourf, hist, series, layers...). Missing or `auto` is the "
                    "variable's first kind; the one drawn is in the X-Kind header",
            "layers": "JSON list of layers for kind=layers: see `layer_schema`",
+           "part": "kind=layers, to stack the layers yourself: `chrome` is the frame, "
+                   "colorbars and title; a number is that visible layer alone on "
+                   "transparent ground (needs `pos`)",
+           "pos": "x,y,w,h of the map's axes, as the X-Axes-Pos header of the `chrome` "
+                  "answer gives it; every part is the same size and lies over the chrome",
            **_POINT, "w": "pixels across (default 900, 200 to 4000)",
            "h": "pixels down (default 560, 150 to 3000)"},
           ("var", "extent"), "image/png"),
@@ -101,16 +144,33 @@ ROUTES: tuple[Route, ...] = (
            "style": "figure style (default paper)", "kind": "plot kind",
            "layers": "JSON layers"},
           ("var", "extent"), "image/png"),
+    Route("/api/export/python", "the figure as a Python file (xarray, matplotlib and "
+          "cartopy only) that draws it again; a map or kind=layers, other plots and "
+          "expressions are refused with the reason",
+          {**_p(_VIEW, "var", "time", "level", "extent", "cmap", "vmin", "vmax"),
+           "style": "figure style (default paper)", "kind": "map or layers",
+           "layers": "JSON layers"},
+          ("var", "extent"), "text/x-python"),
     Route("/api/export/gif", "every step as an animated GIF",
           {**_p(_VIEW, "var", "level", "extent", "cmap", "vmin", "vmax", "colour"),
            "fps": "frames per second (default 8)", "nx": "pixels across",
            "ny": "pixels down"},
           ("var", "extent"), "image/gif"),
     Route("/api/export/netcdf", "one step as a netCDF file: the grid's own cells "
-          "inside the box (not pixels), or a Hovmöller or section with kind=",
+          "inside the box (not pixels), or a Hovmöller or section with kind=. With "
+          "`vars`, several variables (the file's and saved ones) in one file, and "
+          "with `steps` every step of a range, sharing the cells' coordinates",
           {**_p(_VIEW, "var", "time", "level", "extent", "colour"),
-           "nx": "pixels across", "ny": "pixels down"},
-          ("var", "extent"), "application/x-netcdf"),
+           "nx": "pixels across", "ny": "pixels down",
+           "vars": "comma-separated names of fields or saved variables to write "
+                   "together (default: `var` alone); `var` is then not needed",
+           "steps": "`all`, or a range a:b of step numbers (end left out; negative "
+                    "counts from the end) to write every step of, with a time axis "
+                    "(`time=all` or `time=a:b` says the same); written to a file "
+                    "in blocks, so memory stays small; refused only when the file "
+                    "would not fit the free disk space of the export folder "
+                    "(NCVISTA_EXPORT_DIR, else TMPDIR), with what to reduce"},
+          ("extent",), "application/x-netcdf"),
     Route("/api/probe", "the value at one place and step",
           {**_POINT, **_p(_VIEW, "var", "time", "level")},
           ("lon", "lat", "var")),
@@ -138,6 +198,68 @@ ROUTES: tuple[Route, ...] = (
           "the state it sets, or an error saying what is wrong",
           {"text": "the script; keys are listed in `script` in /api/meta",
            "shown": "the field on screen, for an overlay written alone"}),
+    Route("/api/ui", "the open page as data: whether a page is connected, and what it "
+          "shows -- file, variable, step, level, plot, palette, range, colour options, "
+          "projection, view box, the layer list (the legend), the stack, the message "
+          "on screen. Read this to see what a person sees without a picture"),
+    Route("/api/ui/do", "drive the open page: it applies the change as if the person "
+          "had made it, and answers with its new state, or with the error it showed "
+          "(400, as is a request with no page open, with what to do instead)",
+          {"script": "script text, applied as the script box applies it",
+           "layers": "a JSON layer stack for kind=layers: see `layer_schema`",
+           "action": "JSON {select_layer, grid, reset_view, play, kind, panel, time, "
+                     "level}: one or more of these"}),
+    Route("/api/ui/layers", "the open page's layers, top first, each with the `index` "
+          "the layer routes take (0 is the bottom, drawn first), its kind, title, "
+          "field, visible, opacity, level and options. Option names and values are "
+          "in `layer_schema` in /api/meta"),
+    Route("/api/ui/layer/add", "add a layer to the open page; answers with the layers",
+          {"kind": "a layer kind from `layer_schema` in /api/meta (contourf, contour, "
+                   "pcolormesh, coastlines, gridlines, text ...)",
+           "var": "the field, for a field layer (default: the page's)",
+           "u": "the east-west wind field, for vectors", "v": "the north-south one",
+           "file": "the id of another open file the field is read from "
+                   "(/api/datasets; default: the page's own)",
+           "options": "JSON object of the kind's options",
+           "position": "where it goes: a number from 0 (the bottom), `top` (default) "
+                       "or `bottom`",
+           "opacity": "0 (clear) to 1 (solid)", "visible": "true or false",
+           "level": "a level number, or `follow` (default)"}, ("kind",)),
+    Route("/api/ui/layer/remove", "remove a layer from the open page",
+          {"index": "the layer's number, as /api/ui/layers gives it"}, ("index",)),
+    Route("/api/ui/layer/set", "change a layer of the open page: options are merged "
+          "(`null` removes one); opacity, visible and level are the layer's own",
+          {"index": "the layer's number", "options": "JSON object, merged into the "
+           "layer's options", "opacity": "0 (clear) to 1 (solid)",
+           "visible": "true or false", "level": "a level number, or `follow`",
+           "var": "a different field",
+           "file": "the id of the open file the field is read from"}, ("index",)),
+    Route("/api/ui/layer/reorder", "move a layer of the open page",
+          {"index": "the layer's number", "to": "its new number, `top` or `bottom`"},
+          ("index", "to")),
+    Route("/api/ui/layers/batch", "several layer changes as one: applied in order to a "
+          "copy and checked as a whole, and sent to the page only if every one is "
+          "valid; the first that is not is named and nothing changes",
+          {"ops": 'JSON list, each {"op": "add|remove|set|reorder", ...the same '
+                  'parameters as the layer route of that name}'}, ("ops",)),
+    Route("/api/ui/snapshot", "what the open page shows as text: each control with "
+          "its value and valid choices, the layers with their key options, the "
+          "colour bar and range, and any error on screen; the `seq` in its first line "
+          "counts changes",
+          {"since": "a `seq` from an earlier snapshot: only what changed since"},
+          returns="text/plain"),
+    Route("/api/ui/screenshot", "a PNG of what the open page shows, drawn on the "
+          "server from the state the page reported (a layers view as the page draws "
+          "it; a map view as the plot kind map, with axes and a colour bar)",
+          {"w": "pixels across (default: the page's plot pane)",
+           "h": "pixels down (give both, or neither)"}, returns="image/png"),
+    Route("/api/ui/next", "for the page: wait for its next command (long poll)",
+          {"wait": "seconds to wait, at most 25"}),
+    Route("/api/ui/report", "for the page: send its state", {"state": "JSON object"},
+          ("state",)),
+    Route("/api/ui/done", "for the page: the result of a command",
+          {"id": "the command's id", "result": "JSON {ok, error?, state}"},
+          ("id", "result")),
     Route("/api/dims", "tell ncvista which dimensions are x, y, time and level "
           "when it could not work them out",
           {"map": "JSON object {role: dimension}, roles in `setup.options`"}),
@@ -287,6 +409,8 @@ def summary(desc: dict, script_keys: dict[str, str] | None = None) -> dict:
     for v in desc["variables"]:
         row = {"name": v["name"], "label": v["label"], "units": v["units"],
                "levels": v["levels"], "static": v["static"], "on_map": v["spatial"]}
+        if v.get("saved"):
+            row["derived"] = v["derived"]
         if v.get("level_values"):
             row["level_values"] = v["level_values"]
             row["level_units"] = v.get("level_units", "")
@@ -309,9 +433,24 @@ def summary(desc: dict, script_keys: dict[str, str] | None = None) -> dict:
         "variables": variables,
         "plot_kinds": list(desc["kind_caps"]),
         "projections": desc["projections"],
-        "palettes": len(desc["cmaps"]),
+        "palettes": {label: {"use": desc["palette_use"].get(label, ""), "names": names}
+                     for label, names in desc["palettes"].items()},
         "script_keys": script_keys or {},
+        # only with several files open, so a single file's facts are as they were
+        **({"datasets": desc["dataset_rows"]} if desc.get("dataset_rows") else {}),
     }
+
+
+def dataset_lines(rows: list[dict]) -> str:
+    """SHOW DATA: one line per open file -- number, id, file, grid (rows x columns),
+    variable count, first..last time label, steps, and which is on the page."""
+    out = []
+    for r in rows:
+        when = f"{r['first']} .. {r['last']}" if r["first"] else "no time axis"
+        out.append(f"{r['num']}  {r['id']}  {r['file']}  {r['grid'][0]}x{r['grid'][1]}  "
+                   f"{r['variables']} vars  {when}  {r['steps']} steps"
+                   f"{'  primary' if r['primary'] else ''}")
+    return "\n".join(out)
 
 
 def _axis_line(a: dict, key: str) -> str:
@@ -340,6 +479,11 @@ def context_text(s: dict) -> str:
                    f"{' (still scanning)' if t['scanning'] else ''}; "
                    "routes take a step index (0 first, -1 last); "
                    "a script also takes a label")
+    if s.get("datasets"):
+        out.append("open files (number, id, file, grid, variables, times, steps); a "
+                   "script names a field of another by id or number: data2.t2m or "
+                   "t2m[d=2]; a route's `file` takes either:")
+        out.extend("  " + line for line in dataset_lines(s["datasets"]).splitlines())
     out.append("variables (name, units, levels):")
     for v in s["variables"]:
         if not v["on_map"]:
@@ -351,14 +495,21 @@ def context_text(s: dict) -> str:
             if v.get("level_values"):
                 lv += f" = {_span(v['level_values'])} {v.get('level_units', '')}".rstrip()
         out.append(f"  {v['name']}  {v['units'] or '-'}  {lv or 'single level'}"
-                   f"{'  (no time axis)' if v['static'] else ''}")
+                   f"{'  (no time axis)' if v['static'] else ''}"
+                   + (f"  = {v['derived']}  (saved; a name for that expression)"
+                      if v.get("derived") else ""))
     off = [v["name"] for v in s["variables"] if not v["on_map"]]
     if off:
         out.append(f"not on the grid: {', '.join(off[:12])}")
     out.append(f"plot kinds: {', '.join(s['plot_kinds'])}")
-    out.append(f"projections: {', '.join(s['projections'])} (lon/lat map by default); "
-               f"{s['palettes']} palettes, e.g. viridis, RdBu_r, cmo.thermal, "
-               "ferret.default (all in /api/meta)")
+    out.append(f"projections: {', '.join(s['projections'])} (lon/lat map by default)")
+    total = sum(len(g["names"]) for g in s["palettes"].values())
+    out.append(f"palettes for cmap=, {total} by use, best first (all in /api/meta "
+               "`palettes`; default viridis):")
+    for label, group in s["palettes"].items():
+        names = group["names"]
+        more = f" +{len(names) - 4}" if len(names) > 4 else ""
+        out.append(f"  {label} -- {group['use']}: {', '.join(names[:4])}{more}")
     if s["script_keys"]:
         out.append("script keys, for GET /api/script?text=: "
                    + ", ".join(s["script_keys"]))

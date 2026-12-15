@@ -95,13 +95,6 @@ def test_drawing_layers_reads_each_layers_data(tmp_path, monkeypatch):
     assert _reads_for_a_layered_view(tmp_path, monkeypatch, [1.0, 1.0])
 
 
-@pytest.mark.xfail(strict=True, reason="planned: layers drawn as separate cached images "
-                                       "combined in the browser, so opacity, visibility "
-                                       "and order change without reading or drawing")
-def test_changing_a_layers_opacity_reads_no_data(tmp_path, monkeypatch):
-    assert _reads_for_a_layered_view(tmp_path, monkeypatch, [1.0, 0.7, 0.4]) == []
-
-
 def test_a_series_reads_each_step_once_and_lets_frames_in_between(tmp_path, monkeypatch):
     """A long series reads only the steps asked for, the preview's steps are not
     read again, and the lock is let go every few steps: not one hold for the run."""

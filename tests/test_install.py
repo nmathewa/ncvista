@@ -7,6 +7,8 @@ import subprocess
 import sys
 from importlib import metadata
 
+import pytest
+
 from grids import era5_like
 
 
@@ -74,3 +76,38 @@ def test_info_fails_on_a_file_it_cannot_read_as_a_grid(tmp_path):
     path = tmp_path / "station.nc"
     xr.Dataset({"temp": (("time",), np.arange(3.0))}).to_netcdf(path)
     assert cli.main(["info", str(path)]) == 1
+
+
+def test_the_palettes_need_no_package_and_are_chosen_by_use():
+    """cmocean's 22 tables are vendored, so the cmo.* palettes come with ncvista;
+    and every palette is in exactly one group, the one a person or an agent picks
+    from, with viridis (the default) first."""
+    code = (
+        "import sys; sys.modules['cmocean'] = None        # as if not installed\n"
+        "from ncvista._base import palettes; from matplotlib import colormaps\n"
+        "palettes.register()\n"
+        "assert all(f'cmo.{n}' in colormaps for n in palettes.CMOCEAN)\n"
+        "g = palettes.groups(); flat = [n for v in g.values() for n in v]\n"
+        "assert len(flat) == len(set(flat)) == 63 and all(n in colormaps for n in flat)\n"
+        "assert flat[0] == 'viridis' and list(g)[:2] == ['Sequential', 'Diverging']\n"
+        "assert set(g) == set(palettes.uses()) and all(palettes.uses().values())\n")
+    subprocess.run([sys.executable, "-W", "error", "-c", code], check=True)
+
+
+def test_the_vendored_cmocean_tables_are_cmoceans_own():
+    """Where cmocean is installed, its maps and the vendored files are the same numbers."""
+    from importlib import resources
+
+    import numpy as np
+
+    pytest.importorskip("cmocean")
+    import cmocean  # noqa: F401  registers its maps
+    from matplotlib import colormaps
+
+    from ncvista._base import palettes
+
+    folder = resources.files("ncvista._base.palettes") / "cmocean"
+    for n in palettes.CMOCEAN:
+        with resources.as_file(folder / f"{n}-rgb.txt") as path:
+            rgb = np.loadtxt(path)
+        assert np.array_equal(rgb, np.asarray(colormaps[f"cmo.{n}"].colors)[:, :3]), n

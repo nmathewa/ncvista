@@ -326,6 +326,9 @@ def _palette(cmap: str) -> list:
     """
     from matplotlib import colormaps
 
+    if cmap not in colormaps:            # a mistake in the request, with the way out
+        from .palettes import choices
+        raise ValueError(f"{cmap!r} is not a known colormap; by use, {choices()}")
     lut = (np.asarray(colormaps[cmap](np.linspace(0, 1, 255)))[:, :3] * 255)
     return np.vstack([lut.round().astype(np.uint8), [[0, 0, 0]]]).ravel().tolist()
 
@@ -1651,8 +1654,17 @@ class PageHandler(BaseHTTPRequestHandler):
             return False
         body = (b"This ncvista server needs its access link. Open the address ncvista "
                 b"printed when it started -- it ends in ?token=...\n")
+        kind = "text/plain; charset=utf-8"
+        if urlparse(self.path).path.startswith("/api/"):
+            # a page left open across a server restart still holds the old token and
+            # parses every answer as JSON: say it there, in a form it can show
+            body = json.dumps({"error": "this page's access link is out of date (the "
+                               "server was restarted?): reopen the address ncvista "
+                               "printed when it started, it ends in ?token=..."}
+                              ).encode() + b"\n"
+            kind = "application/json; charset=utf-8"
         self.send_response(403)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -1800,9 +1812,24 @@ def _plot_extras(q: dict) -> dict:
         out["layers"] = q["layers"]            # JSON text; gmpas.layers checks it
     if q.get("colour"):
         out["colour"] = q["colour"]            # JSON text; generic.clean_colour checks it
+    if q.get("part") and q.get("layers"):
+        # one layer of the composite on its own ("chrome" is the rest), and the
+        # axes' box to put it at: the page stacks them (see `layers.draw`)
+        out["part"] = q["part"] if q["part"] == "chrome" else int(q["part"])
+        if q.get("pos"):
+            out["pos"] = [float(v) for v in q["pos"].split(",")]
     for key in ("lon", "lat"):
         if q.get(key):
-            out[key] = float(q[key])
+            try:
+                out[key] = float(q[key])
+            except ValueError:
+                raise ValueError(f"{key}={q[key]!r} is not a number: give degrees, "
+                                 f"{key}=147.4") from None
+            if not math.isfinite(out[key]):
+                raise ValueError(f"{key} must be a finite number of degrees")
+    line = _line_params(q)
+    if line:
+        out["line"] = line
     if q.get("hlat0") or q.get("hlat1"):
         out["hov"] = _hov_params(q)
     if all(q.get(k) for k in ("s0lon", "s0lat", "s1lon", "s1lat")):
@@ -1813,6 +1840,47 @@ def _plot_extras(q: dict) -> dict:
         if not all(math.isfinite(v) for v in p) or abs(p[1]) > 90 or abs(p[3]) > 90:
             raise ValueError("section end points must be finite, latitude within 90")
         out["sec"] = ((p[0], p[1]), (p[2], p[3]))
+    return out
+
+
+_LINESTYLES = {"solid": "-", "dashed": "--", "dashdot": "-.", "dotted": ":",
+               "-": "-", "--": "--", "-.": "-.", ":": ":"}
+
+
+def _line_params(q: dict) -> dict:
+    """The style of a series, profile or histogram, checked as it arrives:
+    `lcolor` (a colour name or #hex), `lwidth`, `lstyle`, `llabel` and `bins`."""
+    out: dict = {}
+    if q.get("lcolor"):
+        from matplotlib.colors import is_color_like
+
+        if not is_color_like(q["lcolor"]):
+            raise ValueError(f"color {q['lcolor']!r} is not a colour: a name "
+                             f"(red, tab:blue) or #rrggbb")
+        out["color"] = q["lcolor"]
+    if q.get("lwidth"):
+        try:
+            width = float(q["lwidth"])
+        except ValueError:
+            width = float("nan")
+        if not 0 < width <= 20:
+            raise ValueError(f"linewidth {q['lwidth']!r} is not a number from 0 to 20")
+        out["linewidth"] = width
+    if q.get("lstyle"):
+        if q["lstyle"] not in _LINESTYLES:
+            raise ValueError(f"linestyle {q['lstyle']!r} is not one of "
+                             f"{', '.join(k for k in _LINESTYLES if k.isalpha())}")
+        out["linestyle"] = _LINESTYLES[q["lstyle"]]
+    if q.get("llabel"):
+        out["label"] = q["llabel"][:80]
+    if q.get("bins"):
+        try:
+            bins = int(q["bins"])
+        except ValueError:
+            bins = 0
+        if not 1 <= bins <= 1000:
+            raise ValueError(f"bins {q['bins']!r} is not a whole number from 1 to 1000")
+        out["bins"] = bins
     return out
 
 
@@ -1934,6 +2002,163 @@ def _point_series(series, var, cell, level, pins, progress, cancel, publish):
                 publish(coarse)
         return series.at_cell(var, cell, level, pins, progress=progress,
                               cancel=cancel, pool=pool)
+
+
+#: what an agent may ask the page to do besides a script or a layer stack
+UI_ACTIONS = {
+    "select_layer": "the layer to edit, by its index in `layers` (0 is the bottom)",
+    "grid": "true or false: the page's graticule checkbox",
+    "reset_view": "true: back to the file's own view",
+    "play": "true or false: step through time",
+    "kind": "the plot: map or layers",
+    "panel": "a panel to open: layers, figure, script, colour",
+    "time": "a step index or its label",
+    "level": "a level index",
+}
+
+
+_UI_MORE = ("/api/ui/layers", "/api/ui/layer/add", "/api/ui/layer/remove",
+            "/api/ui/layer/set", "/api/ui/layer/reorder", "/api/ui/layers/batch",
+            "/api/ui/snapshot", "/api/ui/screenshot")
+
+
+def _serve_ui_more(handler, bridge, viewer, path: str, q: dict) -> None:
+    """Layer routes, the text snapshot and the screenshot: see `ncvista.uiroutes`."""
+    from .. import uiroutes as _ui
+
+    def reply(body: dict, status: int = 200) -> None:
+        handler._send(json.dumps(body).encode(), "application/json", status)
+
+    snap = bridge.snapshot()
+    state = snap["state"]
+    if path == "/api/ui/snapshot":
+        try:
+            since = int(q["since"]) if q.get("since") else None
+        except ValueError:
+            raise ValueError("since is a seq from an earlier snapshot, a whole number") \
+                from None
+        text = _ui.snapshot_text(state, viewer.describe(), snap["seq"], snap["connected"],
+                                 bridge.past(since) if since is not None else None, since)
+        return handler._send(text.encode(), "text/plain; charset=utf-8")
+    def draw(pq: dict) -> bytes:
+        """The plot a `screenshot_query` asks for, as /api/plot draws it."""
+        extras = {k: v for k, v in _plot_extras(pq).items() if k != "kind"}
+        if pq["kind"] == "layers":
+            extras["meta"] = {}
+        return viewer.plot(pq["var"], pq["time"], pq["level"], pq["kind"],
+                           [float(v) for v in pq["extent"].split(",")], pq["w"], pq["h"],
+                           pq["cmap"], float(pq["vmin"]) if "vmin" in pq else None,
+                           float(pq["vmax"]) if "vmax" in pq else None, **extras)
+
+    if path == "/api/ui/screenshot":
+        if not hasattr(viewer, "plot"):
+            raise ValueError("this viewer draws no plots to take a picture of")
+        if bool(q.get("w")) != bool(q.get("h")):
+            raise ValueError("give both w and h, or neither")
+        size = (int(q["w"]), int(q["h"])) if q.get("w") else None
+        pq, note = _ui.screenshot_query(state, viewer.home, size)
+        png = draw(pq)
+        return handler._send(png, "image/png",
+                             headers={"X-Kind": pq["kind"], **({"X-Note": note}
+                                                               if note else {})})
+    var = (state or {}).get("var")
+    if path == "/api/ui/layers":
+        if not state:
+            return reply({"connected": snap["connected"], "layers": []})
+        stack, own = _ui.stack_of(state, var)
+        out = {"connected": snap["connected"], "layers": _ui.listing(stack)}
+        if not own:
+            out["note"] = ("the page has not opened its layers: these are the ones it "
+                           "starts from")
+        return reply(out)
+    if not hasattr(viewer, "layer_stack"):
+        raise ValueError("this file is drawn one field at a time: no layers")
+    bridge.require()
+    stack, _ = _ui.stack_of(state, var)
+    if path == "/api/ui/layers/batch":
+        if not q.get("ops"):
+            raise ValueError("ops is required: a JSON list of operations")
+        new = _ui.batch(stack, q["ops"], var)
+    else:
+        new = stack
+        _ui.apply(new, path.rsplit("/", 1)[1], q, var)
+    viewer.layer_stack(json.dumps(new), var)          # the checks the draw would make
+    # and the draw itself, small: a field layer hands options it does not know to
+    # matplotlib, which refuses them only when it draws -- after the page has
+    # already been put on a stack that cannot draw
+    trial, _ = _ui.screenshot_query({**state, "kind": "layers", "layers": new},
+                                    viewer.home, (200, 150))
+    draw(trial)
+    result = bridge.submit({"layers": new})
+    if not result.get("ok"):
+        return reply({"error": result.get("error") or "the page could not apply that",
+                      "state": result.get("state")}, 400)
+    page = (result.get("state") or {}).get("layers")
+    reply({"ok": True, "layers": _ui.listing(page if isinstance(page, dict) else new),
+           **({"note": result["note"]} if result.get("note") else {})})
+
+
+def _serve_ui(handler, bridge, viewer, path: str, q: dict) -> None:
+    """The page and a client as one session: see `ncvista.uibridge`."""
+    def reply(body: dict, status: int = 200) -> None:
+        handler._send(json.dumps(body).encode(), "application/json", status)
+
+    def parsed(name: str):
+        try:
+            return json.loads(q[name])
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{name} is JSON: {exc}") from None
+
+    if path == "/api/ui":
+        return reply(bridge.snapshot())
+    if path == "/api/ui/report":
+        state = parsed("state")
+        if not isinstance(state, dict):
+            raise ValueError("state is a JSON object")
+        bridge.report(state)
+        return reply({"ok": True})
+    if path == "/api/ui/next":
+        return reply(bridge.next(float(q.get("wait", 25))) or {})
+    if path == "/api/ui/done":
+        result = parsed("result")
+        if not isinstance(result, dict):
+            raise ValueError("result is a JSON object")
+        bridge.done(int(q["id"]), result)
+        return reply({"ok": True})
+    if path in _UI_MORE:
+        return _serve_ui_more(handler, bridge, viewer, path, q)
+    if path != "/api/ui/do":
+        return reply({"error": f"no route {path!r}", "see": "/api/routes"}, 404)
+    given = [k for k in ("script", "layers", "action") if q.get(k)]
+    if len(given) != 1:
+        raise ValueError("give exactly one of script, layers or action")
+    kind = given[0]
+    state = bridge.snapshot()["state"] or {}
+    if kind == "script":
+        # checked here the way the page will check it, so a mistake is a 400
+        # at once and the page is not asked
+        _script.read(q["script"], viewer.describe(), state.get("var"))
+        command = {"script": q["script"]}
+    elif kind == "layers":
+        stack = parsed("layers")
+        if not hasattr(viewer, "layer_stack"):
+            raise ValueError("this file is drawn one field at a time: no layers")
+        names = [v["name"] for v in viewer.describe()["variables"] if v.get("spatial")]
+        viewer.layer_stack(q["layers"], state.get("var") or (names[0] if names else ""))
+        command = {"layers": stack}
+    else:
+        action = parsed("action")
+        bad = sorted(set(action) - set(UI_ACTIONS)) if isinstance(action, dict) else None
+        if not action or bad is None or bad:
+            raise ValueError("action is a JSON object with " + (
+                f"no {bad}; " if bad else "") + "keys from: " + "; ".join(
+                f"{k} ({v})" for k, v in UI_ACTIONS.items()))
+        command = {"action": action}
+    result = bridge.submit(command)
+    if not result.get("ok"):
+        return reply({"error": result.get("error") or "the page could not apply that",
+                      "state": result.get("state")}, 400)
+    reply(result)
 
 
 def _serve_dims(handler, viewer, q: dict) -> None:
@@ -2103,6 +2328,8 @@ def _handler(viewer: Viewer, html: str = ""):
     dashboard splices its source switcher in without forking `PAGE`."""
     html = _dressed(html or PAGE)
     held = _view.ViewState()               # /api/view: one view per server
+    from .. import uibridge as _uibridge
+    bridge = _uibridge.Bridge()            # /api/ui: the open page, as one session
 
     class Handler(PageHandler):
         def do_POST(self):
@@ -2145,19 +2372,56 @@ def _handler(viewer: Viewer, html: str = ""):
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
             try:
                 if url.path.startswith("/api/") and _agent.wants_normalising(q) \
-                        and url.path != "/api/script":
+                        and url.path != "/api/script" and not url.path.startswith("/api/ui"):
                     q = _agent.normalise(q, viewer.describe())
                 if url.path == "/":
                     return self._send(html.encode(), "text/html; charset=utf-8")
                 if url.path == "/api/routes":
                     return self._send(json.dumps(_agent.routes_doc()).encode(),
                                       "application/json")
+                if url.path.startswith("/api/ui"):
+                    return _serve_ui(self, bridge, viewer, url.path, q)
                 if url.path == "/api/context" and not getattr(viewer, "needs_setup", False):
                     facts = _agent.summary(viewer.describe(), _script.keys())
                     if q.get("format") == "json":
                         return self._send(json.dumps(facts).encode(), "application/json")
                     return self._send(_agent.context_text(facts).encode(),
                                       "text/plain; charset=utf-8")
+                if url.path == "/api/files" and getattr(viewer, "browse", False):
+                    return self._send(json.dumps(viewer.list_files(q.get("dir", ""))).encode(),
+                                      "application/json")
+                if url.path == "/api/open" and getattr(viewer, "browse", False):
+                    if not q.get("path"):
+                        raise ValueError("path is needed: a file under the root, "
+                                         "as /api/files lists it")
+                    add = q.get("add") in ("1", "true", "yes")
+                    done = viewer.open_file(q["path"], q.get("as") or None, add)
+                    if not add:
+                        held.reset()                # the held view named the old file's fields
+                    return self._send(json.dumps(done).encode(), "application/json")
+                if url.path == "/api/datasets" and getattr(viewer, "browse", False):
+                    return self._send(json.dumps(viewer.datasets()).encode(),
+                                      "application/json")
+                if url.path == "/api/datasets/close" and getattr(viewer, "browse", False):
+                    if not q.get("id"):
+                        raise ValueError("id is needed: an id from /api/datasets")
+                    return self._send(json.dumps(viewer.close_dataset(q["id"])).encode(),
+                                      "application/json")
+                if url.path == "/api/vars" and hasattr(viewer, "saved_variables"):
+                    return self._send(json.dumps(
+                        {"saved": viewer.saved_variables()}).encode(), "application/json")
+                if url.path == "/api/vars/save" and hasattr(viewer, "save_variable"):
+                    if not q.get("name") or not q.get("expr"):
+                        raise ValueError("name and expr are needed: a name for the "
+                                         "variable and the expression it stands for, "
+                                         "e.g. name=sst_anom&expr=sst - sst.mean('time')")
+                    return self._send(json.dumps(
+                        viewer.save_variable(q["name"], q["expr"])).encode(),
+                        "application/json")
+                if url.path == "/api/vars/delete" and hasattr(viewer, "delete_variable"):
+                    return self._send(json.dumps(
+                        viewer.delete_variable(q.get("name", ""))).encode(),
+                        "application/json")
                 if url.path == "/api/status":
                     # cheap: how the time axis stands while the scan runs
                     return self._send(json.dumps({
@@ -2262,15 +2526,21 @@ def _handler(viewer: Viewer, html: str = ""):
                     kind = q.get("kind") or "auto"
                     if kind == "auto" and "auto" not in viewer.kinds(q["var"]):
                         kind = viewer.kinds(q["var"])[0]    # the variable's own default
-                    return self._send(viewer.plot(
+                    where: dict = {}
+                    extras = {k: v for k, v in _plot_extras(q).items() if k != "kind"}
+                    if kind == "layers":
+                        extras["meta"] = where       # the axes' box, for the page
+                    png = viewer.plot(
                         q["var"], int(q.get("time", 0)), int(q.get("level", 0)),
                         kind, extent,
                         int(q.get("w", _agent.PLOT_W)), int(q.get("h", _agent.PLOT_H)),
                         q.get("cmap") or None,
                         float(q["vmin"]) if q.get("vmin") else None,
-                        float(q["vmax"]) if q.get("vmax") else None,
-                        **{k: v for k, v in _plot_extras(q).items() if k != "kind"}),
-                        "image/png", headers={"X-Kind": kind})
+                        float(q["vmax"]) if q.get("vmax") else None, **extras)
+                    heads = {"X-Kind": kind}
+                    if where.get("pos"):
+                        heads["X-Axes-Pos"] = ",".join(f"{v:.6f}" for v in where["pos"])
+                    return self._send(png, "image/png", headers=heads)
                 if url.path == "/api/overlay":
                     extent = [float(v) for v in q["extent"].split(",")]
                     # sized by the browser's map box; the cap keeps a request
@@ -2285,18 +2555,39 @@ def _handler(viewer: Viewer, html: str = ""):
                     with _big_frames:          # a figure, a GIF or a grid: one of the big ones
                         kind = url.path.rsplit("/", 1)[-1]
                         extent = [float(v) for v in q["extent"].split(",")]
-                        var, lvl = q["var"], int(q.get("level", 0))
-                        step = int(q.get("time", 0))
+                        # netCDF of several variables and steps: `vars`, and `steps`
+                        # (or time=all, time=a:b) for every step of a range
+                        names = [n for n in q.get("vars", "").split(",") if n.strip()]
+                        raw = str(q.get("time", "0"))
+                        spec = q.get("steps") or (
+                            raw if raw.lower() == "all" or ":" in raw else None)
+                        var, lvl = q.get("vars") and names[0] or q["var"], \
+                            int(q.get("level", 0))
+                        step = 0 if spec == raw else int(raw)
                         vmin = float(q["vmin"]) if q.get("vmin") else None
                         vmax = float(q["vmax"]) if q.get("vmax") else None
                         stem = f"{var}_{viewer.series.labels[step]}".replace(" ", "_") \
                                                                     .replace(":", "")
+                        if kind == "netcdf" and (names or spec):
+                            what = "_".join(names)[:60] if names else var
+                            stem = f"{what}_{'steps' if spec else viewer.series.labels[step]}" \
+                                .replace(" ", "_").replace(":", "")
                         if kind == "figure":
                             body, ctype, name = (
                                 viewer.figure(var, step, lvl, extent,
                                               q.get("cmap", "viridis"), vmin, vmax,
                                               q.get("style", "paper"), **_plot_extras(q)),
                                 "image/png", f"{stem}.png")
+                        elif kind == "python":
+                            from ncvista import pyexport
+
+                            body, ctype, name = (
+                                pyexport.script(viewer, var, step, lvl, extent,
+                                                q.get("cmap", "viridis"), vmin, vmax,
+                                                q.get("style", "paper"),
+                                                **{"kind": "map", **_plot_extras(q)}
+                                                ).encode(),
+                                "text/x-python; charset=utf-8", f"{stem}.py")
                         elif kind == "gif":
                             body, ctype, name = (
                                 viewer.gif(var, lvl, extent, q.get("cmap", "viridis"),
@@ -2305,6 +2596,28 @@ def _handler(viewer: Viewer, html: str = ""):
                                            _px(q, "ny"),
                                            int(q.get("fps", 8)), **_plot_extras(q)),
                                 "image/gif", f"{var}_animation.gif")
+                        elif kind == "netcdf" and (names or spec):
+                            # several variables or steps: written to a file in blocks,
+                            # then sent in blocks, so memory stays at about one block
+                            path = viewer.netcdf_variables(names or [var], step, lvl,
+                                                           extent, spec)
+                            try:
+                                self.send_response(200)
+                                self.send_header("Content-Type", "application/x-netcdf")
+                                self.send_header(
+                                    "Content-Disposition", 'attachment; filename="'
+                                    + _safe_header_value(f"{stem}.nc").replace('"', "")
+                                    + '"')
+                                self.send_header("Cache-Control", "no-store")
+                                self.send_header("Content-Length",
+                                                 str(path.stat().st_size))
+                                self.end_headers()
+                                with open(path, "rb") as fh:
+                                    while block := fh.read(1 << 20):
+                                        self.wfile.write(block)
+                            finally:
+                                path.unlink(missing_ok=True)
+                            return
                         elif kind == "netcdf":
                             body, ctype, name = (
                                 viewer.netcdf(var, step, lvl, extent,
@@ -2816,6 +3129,11 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 #vars div:hover{background:#252932}
 #vars div.on{background:var(--accent);color:var(--on-accent)}
 #vars div.static{color:var(--dim);font-style:italic}
+#vars div.saved::before{content:"ƒ ";color:var(--dim);font-style:italic}
+#vars div .vx{float:right;color:var(--dim);padding:0 4px;cursor:pointer}
+#vars div .vx:hover{color:#e88}
+#expvarlist label{display:block;font:11px/1.6 ui-monospace,monospace;cursor:pointer}
+#expvarlist input{width:auto;vertical-align:-2px;margin-right:4px}
 #main{flex:1;display:flex;flex-direction:column;min-width:0}
 #right{width:220px;flex:none;background:var(--panel);border-left:1px solid var(--line);
        overflow-y:auto}
@@ -2834,10 +3152,29 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 #stage{flex:1;display:flex;align-items:center;justify-content:center;position:relative;
        padding:12px;min-height:0;overflow:hidden}
 #frame{display:grid;grid-template-columns:auto auto;grid-template-rows:auto auto}
-#plotimg{display:none;max-width:100%;max-height:100%;background:#fff;border-radius:4px}
+/* a plot is drawn at the pane's size, so it lies from the pane's top-left corner:
+   kept there, a resize only changes its size until the new picture arrives, and the
+   frame does not hop from the middle of the pane to the corner */
+#plotimg{display:none;max-width:100%;max-height:100%;background:#fff;border-radius:4px;
+         align-self:flex-start;margin-right:auto}
 /* a plot kind chosen but not drawn yet -- a Hovmöller waiting for "compute",
    a section for its path -- has no image: show nothing, not a broken one */
 #plotimg:not([src]),#plotimg[src=""]{visibility:hidden}
+#lystack{position:absolute;display:none;pointer-events:none}
+#openlist{max-height:240px;overflow-y:auto;margin-top:6px}
+#openlist button{display:block;width:100%;text-align:left;background:none;border:0;
+  color:var(--fg);padding:3px 6px;border-radius:4px;cursor:pointer;font:inherit;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#openlist button:hover{background:var(--line)}
+#openlist .oprow{display:flex;align-items:center}
+#openlist .oprow button{flex:1;width:auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#openlist .opsw{width:auto;margin:0 2px 0 8px;flex:none}
+#openwhere span.crumb{cursor:pointer;color:var(--accent)}#openwhere span.crumb:hover{text-decoration:underline}
+.dsgrp{margin:4px 0}.dsgrp summary{padding:3px 14px;cursor:pointer;color:var(--dim);font-size:11px}
+.dsgrp div{padding:4px 14px 4px 24px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dsgrp div:hover{background:#252932}.dsgrp div.on{background:var(--accent);color:var(--on-accent)}
+#openlist .dir{color:var(--accent)}#openlist .size{color:var(--dim);font-size:11px;margin-left:6px}
+#lystack img{position:absolute;left:0;top:0;width:100%;height:100%}
 /* over a figure the message sits in the top corner: centred it covered the
    title, and at the bottom the x axis */
 #stage.plotting #msg{top:6px;left:auto;right:10px;transform:none}
@@ -2998,15 +3335,28 @@ button.on{background:var(--accent);color:var(--on-accent);border-color:var(--acc
 </style></head><body>
 <div id="side">
   <h1><svg class="logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2260 640" width="2260" role="img" aria-label="ncvista"><rect width="640" height="640" rx="120" fill="#0f1b2d"/><g><rect x="64" y="64" width="64" height="64" fill="rgb(120,200,170)"/><rect x="128" y="64" width="64" height="64" fill="rgb(154,204,148)"/><rect x="192" y="64" width="64" height="64" fill="rgb(168,206,139)"/><rect x="256" y="64" width="64" height="64" fill="rgb(166,206,140)"/><rect x="320" y="64" width="64" height="64" fill="rgb(160,205,145)"/><rect x="384" y="64" width="64" height="64" fill="rgb(132,201,163)"/><rect x="448" y="64" width="64" height="64" fill="rgb(97,182,179)"/><rect x="512" y="64" width="64" height="64" fill="rgb(76,166,187)"/><rect x="64" y="128" width="64" height="64" fill="rgb(134,202,161)"/><rect x="128" y="128" width="64" height="64" fill="rgb(159,205,145)"/><rect x="192" y="128" width="64" height="64" fill="rgb(169,206,139)"/><rect x="256" y="128" width="64" height="64" fill="rgb(193,209,123)"/><rect x="320" y="128" width="64" height="64" fill="rgb(245,213,89)"/><rect x="384" y="128" width="64" height="64" fill="rgb(244,206,86)"/><rect x="448" y="128" width="64" height="64" fill="rgb(168,206,139)"/><rect x="512" y="128" width="64" height="64" fill="rgb(97,182,179)"/><rect x="64" y="192" width="64" height="64" fill="rgb(138,202,159)"/><rect x="128" y="192" width="64" height="64" fill="rgb(146,203,154)"/><rect x="192" y="192" width="64" height="64" fill="rgb(150,204,151)"/><rect x="256" y="192" width="64" height="64" fill="rgb(201,210,118)"/><rect x="320" y="192" width="64" height="64" fill="rgb(242,161,65)"/><rect x="384" y="192" width="64" height="64" fill="rgb(235,121,49)"/><rect x="448" y="192" width="64" height="64" fill="rgb(245,210,88)"/><rect x="512" y="192" width="64" height="64" fill="rgb(118,199,171)"/><rect x="64" y="256" width="64" height="64" fill="rgb(119,199,170)"/><rect x="128" y="256" width="64" height="64" fill="rgb(106,189,175)"/><rect x="192" y="256" width="64" height="64" fill="rgb(98,183,178)"/><rect x="256" y="256" width="64" height="64" fill="rgb(126,201,166)"/><rect x="320" y="256" width="64" height="64" fill="rgb(240,214,93)"/><rect x="384" y="256" width="64" height="64" fill="rgb(243,176,72)"/><rect x="448" y="256" width="64" height="64" fill="rgb(214,211,110)"/><rect x="512" y="256" width="64" height="64" fill="rgb(117,198,171)"/><rect x="64" y="320" width="64" height="64" fill="rgb(96,182,179)"/><rect x="128" y="320" width="64" height="64" fill="rgb(59,153,193)"/><rect x="192" y="320" width="64" height="64" fill="rgb(40,135,197)"/><rect x="256" y="320" width="64" height="64" fill="rgb(55,149,195)"/><rect x="320" y="320" width="64" height="64" fill="rgb(97,183,178)"/><rect x="384" y="320" width="64" height="64" fill="rgb(126,201,166)"/><rect x="448" y="320" width="64" height="64" fill="rgb(114,196,172)"/><rect x="512" y="320" width="64" height="64" fill="rgb(104,187,176)"/><rect x="64" y="384" width="64" height="64" fill="rgb(78,167,186)"/><rect x="128" y="384" width="64" height="64" fill="rgb(38,118,185)"/><rect x="192" y="384" width="64" height="64" fill="rgb(36,83,160)"/><rect x="256" y="384" width="64" height="64" fill="rgb(37,100,173)"/><rect x="320" y="384" width="64" height="64" fill="rgb(42,140,199)"/><rect x="384" y="384" width="64" height="64" fill="rgb(70,161,189)"/><rect x="448" y="384" width="64" height="64" fill="rgb(84,172,183)"/><rect x="512" y="384" width="64" height="64" fill="rgb(100,184,178)"/><rect x="64" y="448" width="64" height="64" fill="rgb(82,171,184)"/><rect x="128" y="448" width="64" height="64" fill="rgb(39,122,188)"/><rect x="192" y="448" width="64" height="64" fill="rgb(36,86,162)"/><rect x="256" y="448" width="64" height="64" fill="rgb(37,97,170)"/><rect x="320" y="448" width="64" height="64" fill="rgb(39,130,194)"/><rect x="384" y="448" width="64" height="64" fill="rgb(59,153,193)"/><rect x="448" y="448" width="64" height="64" fill="rgb(82,170,184)"/><rect x="512" y="448" width="64" height="64" fill="rgb(105,189,175)"/><rect x="64" y="512" width="64" height="64" fill="rgb(102,186,177)"/><rect x="128" y="512" width="64" height="64" fill="rgb(59,153,193)"/><rect x="192" y="512" width="64" height="64" fill="rgb(39,126,191)"/><rect x="256" y="512" width="64" height="64" fill="rgb(39,125,191)"/><rect x="320" y="512" width="64" height="64" fill="rgb(45,142,198)"/><rect x="384" y="512" width="64" height="64" fill="rgb(66,158,190)"/><rect x="448" y="512" width="64" height="64" fill="rgb(90,177,181)"/><rect x="512" y="512" width="64" height="64" fill="rgb(114,196,172)"/><g fill="none" stroke="#fff" stroke-opacity=".75" stroke-width="7" stroke-linecap="round"><path d="M192.0 64 Q232.0 320.0 192.0 576"/><path d="M320.0 64 Q320.0 320.0 320.0 576"/><path d="M448.0 64 Q408.0 320.0 448.0 576"/><path d="M64 192.0 Q320.0 156.0 576 192.0"/><path d="M64 320.0 Q320.0 320.0 576 320.0"/><path d="M64 448.0 Q320.0 484.0 576 448.0"/></g></g><rect x="64" y="64" width="512" height="512" fill="none" stroke="#fff" stroke-opacity=".9" stroke-width="8"/><text x="740" y="450" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="380" font-weight="700" fill="#e6e8ec" textLength="1480" lengthAdjust="spacingAndGlyphs">ncvista</text></svg><span id="title">loading…</span><small id="sub"></small></h1>
+  <div class="sec" id="dsec" style="display:none"><label>open files</label>
+    <div id="dslist" style="font:11px/1.5 ui-monospace,monospace;overflow-wrap:anywhere"></div></div>
   <div class="sec"><label style="margin:0"><input type="checkbox" id="showstatic"
     style="width:auto;vertical-align:-1px"> show mesh &amp; static arrays</label></div>
   <div id="vars"></div>
+  <div id="dsgroups"></div>
+  <details class="sec" id="opensec" style="display:none"><summary>open file</summary>
+    <div class="hint" id="openwhere"></div>
+    <div id="openlist"></div>
+    <div class="hint" id="openhint"></div>
+  </details>
   <div class="sec">
     <label>derive</label>
     <div style="display:flex;gap:6px">
       <input type="text" id="deriveExpr" aria-label="derived field expression" placeholder="a - b, q * 1000, hypot(a,b), diff(a)">
       <button id="deriveBtn">show</button>
     </div>
+    <div style="display:flex;gap:6px;margin-top:6px">
+      <input type="text" id="deriveName" aria-label="name to save the expression under" placeholder="save as (a name)">
+      <button id="deriveSave" title="keep this expression as a variable for the session: in the list above, in layers and scripts, in the data export. Not written to the file">save</button>
+    </div>
+    <div class="hint" id="derivehint"></div>
   </div>
   <details class="sec" id="scriptsec" style="display:none"><summary>script</summary>
     <textarea id="scriptBox" aria-label="script" spellcheck="false"
@@ -3043,7 +3393,7 @@ button.on{background:var(--accent);color:var(--on-accent);border-color:var(--acc
   </div>
   <div id="stage">
     <div id="reducebar" role="progressbar" aria-label="reading steps"></div>
-    <img id="plotimg" alt="the plot"><div id="hovmark"></div>
+    <img id="plotimg" alt="the plot"><div id="lystack"></div><div id="hovmark"></div>
     <div id="frame">
       <div id="latax"></div>
       <div id="wrap">
@@ -3201,16 +3551,21 @@ button.on{background:var(--accent);color:var(--on-accent);border-color:var(--acc
 
   <div class="sec" id="exportsec"><label>export</label>
     <select id="figstyle" title="figure size and dpi">
-      <option value="paper">paper &middot; 10x6 @130</option>
-      <option value="notebook">notebook &middot; 9x5 @100</option>
-      <option value="poster">poster &middot; 16x9 @200</option>
+      <option value="paper">paper &middot; 10x6 @300</option>
+      <option value="notebook">notebook &middot; 9x5 @300</option>
+      <option value="poster">poster &middot; 16x9 @300</option>
     </select>
     <div class="row" style="margin-top:6px">
-      <button id="expfig">figure</button><button id="expnc">data</button>
+      <button id="expfig">figure</button><button id="expnc">data</button><button id="exppy" title="a Python file that draws this figure again">python</button>
     </div>
     <div class="row" style="margin-top:6px">
       <button id="expgif" style="flex:1">animation (GIF)</button>
     </div>
+    <details id="expvars" style="margin-top:6px"><summary title="write several variables, and every time step, in one netCDF file">data: variables and times</summary>
+      <div class="hint">tick what the <b>data</b> button writes together (none: the current field). Written to a file in blocks, so a long run does not need the memory</div>
+      <div id="expvarlist"></div>
+      <label style="display:block;margin-top:4px"><input type="checkbox" id="expall" style="width:auto"> every time step</label>
+    </details>
     <div class="hint" id="exphint">figure is a full plot with axes and
       colorbar; data is this view on a lat-lon grid, sampled nearest-cell
       and <b>not</b> area-conservative</div>
@@ -3323,12 +3678,169 @@ async function setProjection(name, centre){
   if($("#kind") && $("#kind").value!=="map" && P){ $("#kind").value="map"; }
   setMode(); overlay(); draw();
 }
+// Open another file: the server lists the folders under its root and swaps the
+// viewer on /api/open; the page then starts over on the new file.
+let openDir="";
+async function openList(dir){
+  const hint=$("#openhint"); hint.textContent="";
+  const r=await fetch("api/files?dir="+encodeURIComponent(dir||""));
+  if(!r.ok){ hint.textContent=(await r.json()).error; return false; }
+  const d=await r.json(), list=$("#openlist"); list.innerHTML=""; openDir=d.folder;
+  // where: each part of the path goes back to that folder
+  const where=$("#openwhere"); where.textContent="";
+  const crumb=(label, to)=>{ const c=document.createElement("span"); c.className="crumb";
+    c.textContent=label; c.onclick=()=>openList(to); where.append(c); };
+  crumb(d.root.split("/").pop()||d.root, "");
+  let acc=""; (d.folder?d.folder.split("/"):[]).forEach(part=>{
+    acc+=(acc?"/":"")+part; where.append("/"); crumb(part, acc); });
+  if(d.parent===null){ const t=document.createElement("div");
+    t.textContent="top of the folder vista was started in; restart with --root to go higher";
+    where.append(t); }
+  const add=(label, cls, fn, size, host)=>{
+    const b=document.createElement("button"); b.className=cls||""; b.textContent=label;
+    if(size){ const s=document.createElement("span"); s.className="size"; s.textContent=size; b.append(s); }
+    b.onclick=fn; (host||list).append(b);
+  };
+  if(d.parent!==null) add("\u2191 up", "dir", ()=>openList(d.parent));
+  const mb=n=>n>=1073741824 ? (n/1073741824).toFixed(1)+" GB" : (n/1048576).toFixed(n<10485760?1:0)+" MB";
+  d.entries.forEach(e=>{
+    if(e.kind==="folder") add(e.name+"/", "dir", ()=>openList(e.path));
+    else{
+      // a switch: on = open beside the file on the page, shown as layers
+      const row=document.createElement("div"); row.className="oprow";
+      const sw=document.createElement("input"); sw.type="checkbox"; sw.className="opsw";
+      sw.checked=!!e.id; sw.disabled=!!e.id && e.id===d.primary;
+      sw.title=sw.disabled ? "the file on the page" : e.id ? `open as ${e.id}: off closes it`
+        : "on: open beside the file on the page, as layers";
+      sw.onchange=()=>dsToggle(e, sw);
+      row.append(sw);
+      // an open file is just its short id (the file name is the tooltip); the others
+      // keep one ellipsised line of name
+      add(e.id || e.name, "", ()=>openFile(e.path), "", row);
+      row.lastChild.title=e.name+(e.size==null?"":"  ("+mb(e.size)+")");
+      list.append(row);
+    }
+  });
+  if(!d.entries.length) hint.textContent="no netCDF files or Zarr stores here";
+  if(d.truncated) hint.textContent="only the first "+d.entries.length+" are listed";
+  return true;
+}
+// The files open beside the page's, as the server has them. A change (a switch here,
+// or /api/open?add=1 from a client) re-reads the page's meta, so the groups, the
+// layer forms and the switches all follow the server.
+let dsSig=null, dsPrimary=null, dsBusy=false;
+const dsClosed=new Set();
+async function dsSync(force){
+  if(dsBusy || (document.hidden && !force)) return;
+  dsBusy=true;
+  try{
+    const r=await fetch("api/datasets"); if(!r.ok) return;
+    const d=await r.json(), sig=d.datasets.map(x=>x.id+"|"+x.path).join("\\n")
+      +"\\n#"+JSON.stringify(d.saved||{});
+    if(dsSig===null){ dsSig=sig; dsPrimary=d.primary; return; }
+    if(d.primary!==dsPrimary){ location.reload(); return; }     // the page's file was replaced
+    if(sig===dsSig) return;
+    dsSig=sig;
+    const mr=await fetch("api/meta"), mb=await mr.json();
+    if(!mr.ok || !mb.labels){ dsSig=null; say(mb.error||"could not re-read the open files"); return; }
+    M=mb;
+    subtitle();
+    fillVars();
+    if(cur){ const same=M.variables.find(v=>v.name===cur.name);
+      if(same) cur=same;
+      else { const f=M.variables.find(v=>v.spatial && !v.static); if(f) pick(f.name); } }
+    if(LY){
+      const keep=LY.layers.filter(L=>!L.file || lyOther(L.file));
+      const dropped=keep.length!==LY.layers.length;
+      if(dropped){ LY.layers=keep; lySel=Math.min(lySel, Math.max(0, keep.length-1)); }
+      if($("#kind") && $("#kind").value==="layers"){ lyRender(); if(dropped) lyChanged(true); }
+    }
+    if($("#opensec").open) openList(openDir);
+  }catch(e){} finally{ dsBusy=false; }
+}
+function dsLayers(){
+  if(!cur || !cur.kinds || !cur.kinds.includes("layers")){
+    $("#openhint").textContent="pick a map variable first"; return false; }
+  if($("#kind").value!=="layers"){ $("#kind").value="layers"; $("#kind").onchange(); }
+  return true;
+}
+async function dsToggle(e, sw){
+  const hint=$("#openhint"); let failed=""; sw.disabled=true;
+  try{
+    if(sw.checked){
+      hint.textContent="opening\u2026";
+      const r=await fetch("api/open?add=1&path="+encodeURIComponent(e.path)), b=await r.json();
+      if(!r.ok) throw new Error(b.error);
+      await dsSync(true);
+      const names=(M.dataset_info && M.dataset_info[b.id]) ? M.dataset_info[b.id].spatial : [];
+      hint.textContent=names.length ? "" : `${b.id}: no field on a map grid`;
+      if(names.length) dsPick(b.id, names[0]);
+    }else{
+      const r=await fetch("api/datasets/close?id="+encodeURIComponent(e.id)), b=await r.json();
+      if(!r.ok) throw new Error(b.error);
+      await dsSync(true);
+    }
+  }catch(err){ sw.checked=!sw.checked; failed=String(err.message||err); hint.textContent=failed; }
+  finally{
+    sw.disabled=false;
+    // the list redraws and clears its hint: put a refusal back so it can be read
+    if($("#opensec").open){ await openList(openDir); if(failed) hint.textContent=failed; }
+  }
+}
+// one group of fields per file added beside the page's
+function dsGroups(){
+  const box=$("#dsgroups"); box.textContent="";
+  (M.datasets||[]).filter(id=>id!==M.ident).forEach(id=>{
+    const i=M.dataset_info[id], g=document.createElement("details"); g.className="dsgrp";
+    g.open=!dsClosed.has(id); g.ontoggle=()=>{ if(g.open) dsClosed.delete(id); else dsClosed.add(id); };
+    const h=document.createElement("summary"); h.textContent=id;
+    h.title=`${i.file}: ${i.steps} steps, ${i.first}\u2026${i.last}`; g.append(h);
+    i.spatial.forEach(n=>{ const d=document.createElement("div"); d.textContent=n;
+      d.dataset.id=id; d.onclick=()=>dsPick(id, n); g.append(d); });
+    box.append(g);
+  });
+  dsMarks();
+}
+function dsMarks(){
+  document.querySelectorAll("#dsgroups div").forEach(d=>d.classList.toggle("on",
+    !!LY && LY.layers.some(L=>L.file===d.dataset.id && (L.var===d.textContent
+      || L.u===d.textContent || L.v===d.textContent))));
+}
+// a field of an added file: the selected layer takes it, else a new layer
+function dsPick(id, name){
+  if(!dsLayers()) return;
+  const L=LY.layers[lySel];
+  if(L && L.file===id && lyS().kinds[L.kind].needs.includes("var")) L.var=name;
+  else{ const N=lyNew("contourf", id); N.var=name; LY.layers.push(N); lySel=LY.layers.length-1; }
+  lyRender(); lyChanged(true);
+}
+setInterval(dsSync, 3000);
+async function openFile(path, add){
+  const hint=$("#openhint"); hint.textContent="opening\u2026";
+  const r=await fetch("api/open?path="+encodeURIComponent(path)+(add ? "&add=1" : ""));
+  if(!r.ok){ hint.textContent=(await r.json()).error; return; }
+  location.reload();
+}
+async function openSetup(){
+  try{
+    const r=await fetch("api/files"); if(!r.ok) return;     // a server that cannot open files
+    $("#opensec").style.display="";
+    $("#opensec").addEventListener("toggle", ()=>{ if($("#opensec").open) openList(""); });
+  }catch(e){}
+}
 async function boot(){
-  M = await (await fetch("api/meta")).json();
+  // the page needs the whole meta: an error body or a half one is not kept, the page
+  // says what the server said and asks again, so it is never left empty
+  for(;;){
+    const r = await fetch("api/meta"), m = await r.json().catch(()=>({}));
+    if(r.ok && m.labels && m.cmaps){ M = m; break; }
+    say(m.error || "waiting for the server\u2026");
+    await new Promise(res=>setTimeout(res, 2000));
+  }
+  openSetup(); dsSync(true);
   $("#title").textContent = M.file;
   if(M.palettes){                      // --generic: palettes grouped by their source
-    const names={matplotlib:"matplotlib", cmocean:"cmocean",
-                 ferret:"Ferret", grads:"GrADS"};
+    const names={};                    // groups arrive named, by what they are for
     Object.entries(M.palettes).forEach(([group, list])=>{
       if(!list.length) return;
       const og=document.createElement("optgroup"); og.label=names[group]||group;
@@ -3426,7 +3938,7 @@ const LY_VERB={pcolormesh:"pcolormesh", contourf:"contourf", contour:"contour",
                imshow:"imshow", quiver:"vectors", barbs:"barbs", streamplot:"streamlines",
                gridvalues:"gridvalues", coastlines:"coastlines", borders:"borders", states:"states",
                land:"land", ocean:"ocean", lakes:"lakes", rivers:"rivers",
-               gridlines:"gridlines"};
+               gridlines:"gridlines", text:"text"};
 function scriptPy(v){
   if(typeof v==="boolean") return v ? "True" : "False";
   if(typeof v==="number") return String(v);
@@ -3442,13 +3954,17 @@ function scriptLayers(){
   const t=$("#time").value, rows=[`view(region=(${regionOf(view).map(scriptNum).join(", ")}))`];
   for(const L of LY.layers){
     const verb=LY_VERB[L.kind];
-    if(!verb || L.visible===false) continue;
+    if(!verb) continue;
     const lev=(L.level==null || L.level==="follow") ? $("#level").value : L.level;
-    const pick=n=>{ const v=varNamed(n);
-      const what=/^\\w+$/.test(n) ? n : `(${n})`;       // (a - b).isel(...)
+    const pick=n=>{ const v=lyOther(L.file) ? {levels:(M.dataset_info[L.file].levels[n]||1)}
+                                              : varNamed(n);
+      const what=lyOther(L.file) ? `${L.file}.${n}`      // b.t2m.isel(...)
+        : /^\\w+$/.test(n) ? n : `(${n})`;       // (a - b).isel(...)
       return `${what}.isel(time=${t}${v && v.levels>1 ? `, level=${lev}` : ""})`; };
     const args=(L.var ? [pick(L.var)] : L.u ? [pick(L.u), pick(L.v)] : []).concat(
-      Object.entries({...(L.options||{}), mpl:undefined, ...((L.options||{}).mpl||{})})
+      Object.entries({...(L.options||{}), mpl:undefined, ...((L.options||{}).mpl||{}),
+                      ...(L.opacity!=null && L.opacity!==1 ? {opacity:L.opacity} : {}),
+                      ...(L.visible===false ? {visible:false} : {})})
         .filter(([,v])=>v!=null && v!=="")
         .map(([k,v])=>`${k}=${Array.isArray(v) ? "["+v.map(scriptPy).join(", ")+"]"
                                                 : scriptPy(v)}`));
@@ -3515,10 +4031,12 @@ async function scriptSet(s, first){
     // the other plots are drawn on the lon/lat map
     if(s.kind!=="map" && P && !("proj" in s)){
       $("#proj").value=""; await setProjection(""); }
+    if(![...$("#kind").options].some(o=>o.value===s.kind)){   // a script asked for it
+      const o=document.createElement("option"); o.value=s.kind;
+      o.textContent=(M.kind_labels||{})[s.kind]||s.kind; $("#kind").append(o); }
     $("#kind").value=s.kind; setMode();
     if(s.kind==="layers" && s.layers){
       LY=s.layers; lySel=Math.max(0, LY.layers.length-1); lyRender();
-      try{ localStorage.setItem(lyKey(), JSON.stringify(LY)); }catch(e){}
     }
     if(!plotMode()) layout();
   }
@@ -3554,6 +4072,16 @@ async function scriptSet(s, first){
   if(box){ view=fit(box); clamp(); }
   else if("region" in s || "box" in s){ view={...home}; clamp(); }
   if(PT) ptStale("the view changed");
+  // a Hovm\u00f6ller starts from the view (`region =` is the fallback for its band and
+  // longitudes) and takes what hovmoller(band=, lons=, steps=) says over it
+  if(s.kind==="hovmoller"){
+    hovFromView();
+    const h=s.hov||{};
+    if(h.band){ $("#hlat0").value=h.band[0]; $("#hlat1").value=h.band[1]; }
+    if(h.lons){ $("#hlon0").value=h.lons[0]; $("#hlon1").value=h.lons[1]; }
+    if(h.steps){ $("#hs0").value=h.steps[0]; $("#hs1").value=h.steps[1]; }
+    hovWant=hovKey(); hovAxis=null; hovEstimate();
+  }
   // a series or a profile at a point, on a page that reads them in the point
   // panel: open it there once the map this script asked for is drawn
   if(s.panel && s.point) setTimeout(()=>ptAt(s.point[0], s.point[1], s.panel), 0);
@@ -3649,11 +4177,25 @@ async function dimsSend(map, quiet){
     const body = await r.json();
     if(!r.ok){ if(!quiet) $("#dimshint").textContent = body.error; return false; }
     try{ localStorage.setItem(dimsKey(), JSON.stringify(map)); }catch(e){}
-    M = await (await fetch("api/meta")).json();     // the axes moved: re-read
+    const mr = await fetch("api/meta"), mb = await mr.json();     // the axes moved: re-read
+    if(!mr.ok || !mb.labels){ if(!quiet) $("#dimshint").textContent = mb.error || "meta unreadable"; return false; }
+    M = mb;
     return true;
   }catch(e){ if(!quiet) $("#dimshint").textContent = String(e); return false; }
 }
 function subtitle(){
+  // several files open: one line each (SHOW DATA) -- number, id, file, grid, times
+  if(M.dataset_rows){
+    const box=$("#dslist"); box.textContent="";
+    M.dataset_rows.forEach(r=>{
+      const d=document.createElement("div");
+      d.title=`${r.variables} variables, ${r.steps} steps`+(r.primary ? ", on the page" : "");
+      d.textContent=`${r.num} ${r.id} \u00b7 ${r.file} \u00b7 ${r.grid[0]}\u00d7${r.grid[1]}`+
+        (r.first ? ` \u00b7 ${r.first}\u2026${r.last}` : "")+(r.primary ? " \u25cf" : "");
+      box.append(d); });
+    $("#dsec").style.display="";
+    dsGroups();
+  }else{ $("#dsec").style.display="none"; $("#dsgroups").textContent=""; }
   $("#sub").textContent = `${M.cells.toLocaleString()} cells \u00b7 `+
     `${M.regional?"regional":"global"} \u00b7 ${M.steps} step${M.steps>1?"s":""}`+
     ` in ${M.files} file${M.files>1?"s":""}${M.scanning?" \u00b7 scanning\u2026":""}`;
@@ -3663,17 +4205,30 @@ function fillVars(){
   $("#vars").innerHTML="";
   M.variables.filter(v=>show||!v.static).forEach(v=>{
     const d=document.createElement("div");d.textContent=v.name;d.title=v.label;
+    d.dataset.name=v.name;
     if(v.static) d.classList.add("static");
+    if(v.saved){                      // a name for an expression: marked, and can be deleted
+      d.classList.add("saved");
+      const x=document.createElement("span"); x.className="vx"; x.textContent="×";
+      x.title="delete "+v.name; x.onclick=e=>{ e.stopPropagation(); varDelete(v.name); };
+      d.append(x);
+    }
     d.onclick=()=>pick(v.name);$("#vars").append(d);
   });
-  if(cur) [...$("#vars").children].forEach(d=>d.classList.toggle("on",d.textContent===cur.name));
+  if(cur) [...$("#vars").children].forEach(d=>d.classList.toggle("on",d.dataset.name===cur.name));
+  expVarsFill();
 }
 $("#showstatic").addEventListener("change", fillVars);
 
+let lyFailed=false;      // the stack on screen failed to draw
 function pick(name){
   stopPlayback();
   cur = M.variables.find(v=>v.name===name);
-  [...$("#vars").children].forEach(d=>d.classList.toggle("on",d.textContent===name));
+  if(lyFailed && LY && cur.spatial){       // a variable clicked after a failure starts afresh
+    LY=lyDefault(); lySel=Math.max(0, LY.layers.length-1); lyFailed=false;
+    $("#lyhint").textContent=""; say(""); lyRender(); lySave();
+  }
+  [...$("#vars").children].forEach(d=>d.classList.toggle("on",d.dataset.name===name));
   $("#time").max=M.steps-1; $("#tlab").textContent=M.labels[$("#time").value|0];
   $("#level").max=cur.levels-1; $("#level").value=0; $("#llab").textContent=0;
   // Say which axis the one slider drives. A field with more than one -- ozone
@@ -3697,9 +4252,16 @@ function fillKinds(){
   if(!cur || !cur.kinds){ box.style.display="none"; setMode(); return; }
   const keep=sel.value;
   sel.innerHTML="";
-  cur.kinds.forEach(k=>{ const o=document.createElement("option"); o.value=k;
+  // a map has two views: the map, and layers, which draw every other kind of
+  // field plot (filled, lines, cells, image) and more. The server still has the
+  // single-field kinds, for scripts and the API; a field with no layers keeps its own
+  // Without the chat add-on the menu is the whole list (histogram, series, profile,
+  // Hovm\u00f6ller, ...), with their forms; a chat model draws those by script instead.
+  const shown = cur.kinds.includes("layers") && M.chat!==undefined
+    ? cur.kinds.filter(k=>k==="map" || k==="layers") : cur.kinds;
+  shown.forEach(k=>{ const o=document.createElement("option"); o.value=k;
     o.textContent=(M.kind_labels||{})[k]||k; sel.append(o); });
-  sel.value = cur.kinds.includes(keep) ? keep : cur.kinds[0];
+  sel.value = shown.includes(keep) ? keep : shown[0];
   box.style.display="";
   setMode();
 }
@@ -3735,6 +4297,7 @@ function setMode(){
   $("#stage").classList.toggle("plotting", p);
   const layering = p && $("#kind").value==="layers";
   document.body.classList.toggle("layering", layering);
+  if(!layering) $("#lystack").style.display = "none";
   $("#layersec").style.display = layering ? "" : "none";
   if(layering) lyOpen();
   ["#zoom","#home","#grid"].forEach(id=>{ $(id).disabled=!c.pan || (id==="#grid" && !!P); });
@@ -3761,8 +4324,12 @@ function exportModes(){
   const off=(sel, why)=>{ const b=$(sel); if(!b) return;
     b.disabled=!!why; b.title = why || ""; };
   off("#expgif", P ? LONLAT_ONLY : c.gif ? "" : "this plot has no animated export");
-  off("#expnc", P ? LONLAT_ONLY : c.data ? "" : "netCDF export is for the map and the Hovmöller");
+  const several=EXPV.size>0 || ($("#expall") && $("#expall").checked);
+  off("#expnc", P ? LONLAT_ONLY : (c.data || several) ? ""
+      : "netCDF export is for the map and the Hovmöller, or tick variables under it");
   off("#expfig", P ? LONLAT_ONLY : "");
+  off("#exppy", P ? LONLAT_ONLY : (plotMode() && $("#kind").value!=="layers")
+      ? "the Python file draws the map and layers plots" : "");
 }
 let probePt=null;       // last clicked map point: where series and profiles are taken
 // A field by name as the server resolves it (gmpas/derive.py): the exact
@@ -3807,7 +4374,78 @@ function pickDerived(expr){
   ptRefresh();
   overlay(); draw();
 }
-$("#deriveBtn").onclick = ()=>pickDerived($("#deriveExpr").value.trim());
+// A saved variable is a name for an expression, kept by the server for this session
+// (never written to the file). It is a variable like the file's own once saved: in the
+// list, in layers and scripts, in the exports.
+const NAMED=/^\\s*([A-Za-z_]\\w*)\\s*=(?!=)\\s*(.+?)\\s*$/;
+async function metaReload(){
+  try{
+    const r=await fetch("api/meta"), m=await r.json().catch(()=>({}));
+    if(!r.ok || !m.labels || !m.cmaps) return false;
+    M=m; fillVars(); subtitle(); dsGroups();
+    if(cur) cur=M.variables.find(v=>v.name===cur.name)||cur;
+    return true;
+  }catch(e){ return false; }
+}
+async function varSave(name, expr){
+  const hint=$("#derivehint"); hint.textContent="";
+  try{
+    const r=await fetch("api/vars/save?"+new URLSearchParams({name, expr})),
+          b=await r.json().catch(()=>({}));
+    if(!r.ok){ hint.textContent=b.error||"could not save"; return false; }
+    if(!(await metaReload())){ hint.textContent="saved, but the list could not be re-read"; return false; }
+    $("#deriveName").value=""; $("#deriveExpr").value="";
+    pick(name);
+    hint.textContent=`${name} = ${expr}`;
+    return true;
+  }catch(e){ hint.textContent=String(e.message||e); return false; }
+}
+async function varDelete(name){
+  const hint=$("#derivehint"); hint.textContent="";
+  try{
+    const r=await fetch("api/vars/delete?name="+encodeURIComponent(name)),
+          b=await r.json().catch(()=>({}));
+    if(!r.ok){ hint.textContent=b.error||"could not delete"; return; }
+    EXPV.delete(name);
+    let dropped=false;
+    if(LY){                                   // layers that drew it stop drawing
+      const keep=LY.layers.filter(L=>![L.var, L.u, L.v].includes(name)||L.file);
+      dropped=keep.length!==LY.layers.length;
+      if(dropped){ LY.layers=keep; lySel=Math.min(lySel, Math.max(0, keep.length-1)); }
+    }
+    const wasCurrent=cur && cur.name===name;
+    await metaReload();
+    if(wasCurrent){ const f=M.variables.find(v=>v.spatial && !v.static); if(f) pick(f.name); }
+    else if(dropped && $("#kind") && $("#kind").value==="layers"){ lyRender(); lyChanged(true); }
+    hint.textContent=`${name} deleted`;
+  }catch(e){ hint.textContent=String(e.message||e); }
+}
+$("#deriveBtn").onclick = ()=>{
+  $("#derivehint").textContent="";
+  const t=$("#deriveExpr").value.trim(), m=NAMED.exec(t);
+  if(m) varSave(m[1], m[2]); else pickDerived(t);
+};
+$("#deriveSave").onclick = ()=>{
+  let name=$("#deriveName").value.trim(), expr=$("#deriveExpr").value.trim();
+  const m=NAMED.exec(expr);
+  if(m){ name=name||m[1]; expr=m[2]; }
+  if(!name || !expr){ $("#derivehint").textContent="type an expression above and a name to save it under"; return; }
+  varSave(name, expr);
+};
+$("#deriveName").addEventListener("keydown", e=>{ if(e.key==="Enter"){ e.preventDefault(); $("#deriveSave").click(); } });
+// which variables the data export writes together (none ticked: the current field)
+const EXPV=new Set();
+function expVarsFill(){
+  const box=$("#expvarlist"); if(!box || !M) return;
+  box.textContent="";
+  M.variables.filter(v=>v.spatial).forEach(v=>{
+    const l=document.createElement("label"), c=document.createElement("input");
+    c.type="checkbox"; c.checked=EXPV.has(v.name);
+    c.onchange=()=>{ if(c.checked) EXPV.add(v.name); else EXPV.delete(v.name); exportModes(); };
+    l.append(c, v.name+(v.saved?" ƒ":"")); l.title=v.label; box.append(l);
+  });
+}
+$("#expall").onchange=()=>exportModes();
 $("#deriveExpr").addEventListener("keydown", e=>{
   if(e.key==="Enter"){ e.preventDefault(); $("#deriveBtn").click(); }
 });
@@ -4072,14 +4710,15 @@ function reduceBar(frac){
   b.style.display = frac==null ? "none" : "block";
   if(frac!=null) b.style.width=(100*frac).toFixed(1)+"%";
 }
-async function reduceReady(ctrl){
-  const key=cur.name+"|"+$("#level").value;
+async function reduceReady(ctrl, name){
+  name=name||cur.name;
+  const key=name+"|"+$("#level").value;
   if(reduceKey && reduceKey!==key){        // moved on: stop the read nobody wants
     const [v, l]=reduceKey.split("|");
     fetch("api/reduce?"+new URLSearchParams({var:v, level:l, cancel:"1"}));
   }
   reduceKey=key;
-  const p=new URLSearchParams({var:cur.name, level:$("#level").value});
+  const p=new URLSearchParams({var:name, level:$("#level").value});
   if(REDUCE_YES[key]) p.set("go","1");
   const r=await fetch("api/reduce?"+p, {signal:ctrl.signal});
   const d=await r.json();
@@ -4087,7 +4726,7 @@ async function reduceReady(ctrl){
   if(d.state==="done"){ reduceBar(null); reduceKey=null; return true; }
   if(d.state==="ask"){
     const gb=d.bytes/2**30;
-    if(!confirm(`${cur.name} reads ${d.steps.toLocaleString("en")} steps, about `+
+    if(!confirm(`${name} reads ${d.steps.toLocaleString("en")} steps, about `+
         `${gb>=10 ? gb.toFixed(0) : gb.toFixed(1)} GB, from the files. `+
         `That can take minutes on the machine running ncvista.\n\nRead them?`)){
       reduceKey=null;
@@ -4098,14 +4737,20 @@ async function reduceReady(ctrl){
   const [done, total]=d.progress;
   reduceBar(total ? done/total : 0);
   say(`reading ${done.toLocaleString("en")} / ${total.toLocaleString("en")} steps `+
-      `for ${cur.name}\u2026`);
+      `for ${name}\u2026`);
   clearTimeout(reducePoll);
   reducePoll=setTimeout(()=>{
-    if(cur && cur.name+"|"+$("#level").value===key) draw(); }, 700);
+    if(cur && (cur.name+"|"+$("#level").value===key
+        || ($("#kind").value==="layers" && reduceKey===key))) draw(); }, 700);
   return false;
 }
 
+let drawBusy=0;           // draws in flight: a client driving the page waits for none
 async function draw(){
+  drawBusy++;
+  try{ return await drawNow(); } finally{ drawBusy--; }
+}
+async function drawNow(){
   if(!cur || HOLD) return;
   if(plotMode()) return drawPlot();
   // Selecting something new mid-render used to queue behind the render
@@ -4117,7 +4762,7 @@ async function draw(){
   if(drawCtrl) drawCtrl.abort();
   const ctrl = drawCtrl = new AbortController();
   try{
-  if(M.time_statistics && REDUCES.test(cur.name) && !(await reduceReady(ctrl))) return;
+  if(M.time_statistics && (REDUCES.test(cur.name) || cur.reduces) && !(await reduceReady(ctrl))) return;
   else if(reduceKey){ reduceReady(ctrl).catch(()=>{}); }
   const b=outset(boxOf(view)), [fnx, fny]=frameSize();
   const p=new URLSearchParams({var:cur.name,time:$("#time").value,
@@ -4150,6 +4795,87 @@ async function draw(){
     if(drawCtrl===ctrl) drawCtrl=null;  // don't clobber a newer request's state
   }
 }
+// The composite is drawn as separate pictures the page stacks: the frame,
+// colorbars and title ("chrome"), then each visible layer alone on transparent
+// ground at the same place. Opacity and order are CSS; a change to one layer's
+// options draws that layer again and nothing else. Pictures are kept by what
+// they depend on, so going back to a view already seen asks for nothing.
+const LYC=new Map(), LYMAX=60;
+let lyUrls=[];
+async function lyPart(base, key, q, ctrl){
+  const k=base+"|"+key;
+  if(LYC.has(k)){ const v=LYC.get(k); LYC.delete(k); LYC.set(k, v); return v; }
+  const p=new URLSearchParams(base);
+  for(const [a,b] of Object.entries(q)) p.set(a,b);
+  const r=await fetch("api/plot?"+p, {signal: ctrl.signal});
+  if(!r.ok) throw new Error((await r.json()).error);
+  const v={blob:await r.blob(), pos:r.headers.get("X-Axes-Pos")};
+  LYC.set(k, v);
+  while(LYC.size>LYMAX) LYC.delete(LYC.keys().next().value);
+  return v;
+}
+function lyPlace(){
+  const img=$("#plotimg"), box=$("#lystack");
+  box.style.left=img.offsetLeft+"px"; box.style.top=img.offsetTop+"px";
+  box.style.width=img.offsetWidth+"px"; box.style.height=img.offsetHeight+"px";
+}
+window.addEventListener("resize", ()=>{ if($("#lystack").style.display==="block") lyPlace(); });
+// The stack is laid over the frame by copying its box, so it must follow the frame
+// whenever that moves or changes size, not only on a window resize: a browser zoom
+// step, a picture that decodes late or a pane that settles after a draw all left the
+// layers at an older size and place while the frame was the new one.
+if(window.ResizeObserver){
+  const follow=new ResizeObserver(()=>{ if($("#lystack").style.display==="block") lyPlace(); });
+  follow.observe($("#plotimg")); follow.observe($("#stage"));
+}
+$("#plotimg").addEventListener("load", ()=>{ if($("#lystack").style.display==="block") lyPlace(); });
+// opacity moved: restyle the pictures already on the page, no request
+function lyRestyle(){
+  const box=$("#lystack"), vis=lyDrawn().layers.filter(L=>L.visible!==false);
+  if(box.style.display!=="block" || box.children.length!==vis.length) return false;
+  vis.forEach((L,i)=>{ box.children[i].style.opacity=L.opacity; });
+  return true;
+}
+async function drawLayers(p, ctrl, t0){
+  const b=new URLSearchParams(p); b.delete("layers");
+  const S=lyDrawn();
+  const base=b.toString(), full=JSON.stringify(S);
+  const vis=S.layers.filter(L=>L.visible!==false);
+  // a saved variable that reduces over time is built once before the layers use it
+  const reducing=new Set();
+  vis.forEach(L=>{ if(!L.file) [L.var, L.u, L.v].forEach(n=>{
+    const v=n && M.variables.find(x=>x.name===n); if(v && v.reduces) reducing.add(n); }); });
+  for(const n of reducing){ if(!(await reduceReady(ctrl, n))) return; }
+  const bare=L=>{ const c={...L}; delete c.opacity; delete c.visible; return c; };
+  const fig=JSON.stringify(S.figure);
+  const chrome=await lyPart(base, "chrome"+fig+JSON.stringify(vis.map(bare)),
+                            {layers:full, part:"chrome"}, ctrl);
+  const parts=[];
+  for(let k=0; k<vis.length; k++){            // one at a time: matplotlib is not thread-safe
+    parts.push(await lyPart(base+"&pos="+chrome.pos, "part"+fig+JSON.stringify(bare(vis[k])),
+                            {layers:full, part:k, pos:chrome.pos}, ctrl));
+  }
+  if(ctrl.signal.aborted) return;
+  lyUrls.forEach(u=>URL.revokeObjectURL(u)); lyUrls=[];
+  const url=blob=>{ const u=URL.createObjectURL(blob); lyUrls.push(u); return u; };
+  const img=$("#plotimg"), box=$("#lystack");
+  img.onload=null;
+  img.src=url(chrome.blob);
+  try{ await img.decode(); }catch(e){}
+  // A newer draw may have started, and finished from the cache, during the decode;
+  // building this older stack now would lay parts of the old size over its frame
+  // (layers in a smaller box than the frame after a run of zoom or resize steps).
+  if(ctrl.signal.aborted) return;
+  box.innerHTML="";
+  parts.forEach((v,i)=>{
+    const im=document.createElement("img");
+    im.src=url(v.blob); im.style.opacity=vis[i].opacity; box.append(im);
+  });
+  box.style.display="block"; lyPlace();
+  say(`${cur.label} \u00b7 layers \u00b7 ${Math.round(performance.now()-t0)} ms`);
+  clearTimeout(plotSayTimer);
+  plotSayTimer=setTimeout(()=>{ if(plotMode()) say(""); }, 2500);
+}
 let plotSayTimer=null;
 async function drawPlot(){
   if($("#kind").value==="hovmoller") return drawHov();
@@ -4163,11 +4889,25 @@ async function drawPlot(){
       w:Math.max(300, st.clientWidth-24), h:Math.max(220, st.clientHeight-24)});
     if($("#vmin").value) p.set("vmin",$("#vmin").value);
     if($("#vmax").value) p.set("vmax",$("#vmax").value);
-    if($("#kind").value==="layers") p.set("layers", JSON.stringify(LY));
+    if($("#kind").value==="layers") p.set("layers", JSON.stringify(lyDrawn()));
     if($("#kind").value==="section")
       Object.entries(secParams()).forEach(([k,v])=>p.set(k,v));
     if(colourParam()) p.set("colour", colourParam());
     const t0=performance.now();
+    if($("#kind").value==="layers" && lyDrawn().layers.some(L=>L.visible!==false)){
+      try{
+        await drawLayers(p, ctrl, t0);
+        $("#lyhint").textContent=lyNote(); lyFailed=false;
+        lySave();
+      }catch(e){
+        if(e.name==="AbortError") return;
+        clearTimeout(plotSayTimer); say(e.message||e); lyFailed=true;
+        $("#lyhint").textContent=(e.message||String(e))
+          + " \u2014 pick a variable to start again, or reload for the last layers that drew";
+      }
+      return;
+    }
+    $("#lystack").style.display="none";
     const r=await fetch("api/plot?"+p, {signal: ctrl.signal});
     if(!r.ok){
       const err=(await r.json()).error;
@@ -4208,12 +4948,34 @@ $("#kind").onchange = ()=>{
 let LY=null, lySel=0, lyTimer=null, lyDragFrom=null;
 function lyS(){ return M.layer_schema; }
 function lyKey(){ return "ncvista.layers."+M.file; }
-function lySpatial(){ return M.variables.filter(v=>v.spatial).map(v=>v.name); }
+// Several files open (M.datasets): a layer may name another one's field with `file`
+function lyOther(file){ return !!(file && M.dataset_info && M.dataset_info[file]
+                                  && file!==M.ident); }
+function lySpatial(file){
+  return lyOther(file) ? M.dataset_info[file].spatial
+                       : M.variables.filter(v=>v.spatial).map(v=>v.name); }
+// no step at the page's time in that file: the layer is left out, and said so
+function lyMissing(L){
+  if(!lyOther(L.file)) return false;
+  return !M.dataset_info[L.file].labels.includes(M.labels[+$("#time").value|0]);
+}
+function lyDrawn(){
+  if(!LY.layers.some(lyMissing)) return LY;
+  return {...LY, layers:LY.layers.map(L=>lyMissing(L) ? {...L, visible:false} : L)};
+}
+function lyNote(){
+  const gone=LY.layers.filter(L=>L.visible!==false && lyMissing(L));
+  return gone.length ? "not drawn: "+gone.map(L=>`${L.file}:${L.var||L.u}`).join(", ")
+    +` has no step at ${M.labels[+$("#time").value|0]} (layers from another file are `
+    +"matched on the exact time)" : "";
+}
 function lyGuess(names, re, fallback){ return names.find(n=>re.test(n)) || fallback; }
-function lyNew(kind){
-  const spec=lyS().kinds[kind], names=lySpatial();
+function lyNew(kind, file){
+  const spec=lyS().kinds[kind], names=lySpatial(file);
   const L={kind, visible:true, opacity:1, level:"follow", options:{}};
-  if(spec.needs.includes("var")) L.var = (cur && cur.spatial) ? cur.name : names[0];
+  if(lyOther(file) && (spec.needs.length)) L.file=file;
+  if(spec.needs.includes("var"))
+    L.var = (!lyOther(file) && cur && cur.spatial) ? cur.name : names[0];
   if(spec.needs.includes("u")){
     L.u = lyGuess(names, /^(u|u10|u100|uwnd|ua|uas|u_?wind|.*_u)$/i, names[0]);
     L.v = lyGuess(names, /^(v|v10|v100|vwnd|va|vas|v_?wind|.*_v)$/i, names[1]||names[0]);
@@ -4223,10 +4985,23 @@ function lyNew(kind){
 function lyDefault(){
   return {figure:{}, layers:[lyNew("contourf"), lyNew("coastlines"), lyNew("gridlines")]};
 }
+// A stack as the page works on it: the server and the page's own report leave out
+// what is the default, and a form needs the keys there
+function lyFill(stack){
+  (stack.layers||[]).forEach(L=>{
+    if(L.visible===undefined) L.visible=true;
+    if(L.opacity===undefined) L.opacity=1;
+    if(L.level===undefined) L.level="follow";
+    if(!L.options) L.options={};
+  });
+  stack.figure=stack.figure||{};
+  return stack;
+}
 function lyOpen(){
   if(!LY){
     try{ LY=JSON.parse(localStorage.getItem(lyKey())||"null"); }catch(e){ LY=null; }
     if(!LY || !Array.isArray(LY.layers)) LY=lyDefault();
+    lyFill(LY);
     lySel=Math.max(0, LY.layers.length-1);
     const sel=$("#lyAddKind"); sel.innerHTML="";
     for(const group of ["field","vector","feature"]){
@@ -4239,18 +5014,21 @@ function lyOpen(){
   }
   lyRender();
 }
+// A stack is kept for the next visit only once it has drawn: one that fails
+// would otherwise come back at every reopening, with the same error
+function lySave(){ try{ localStorage.setItem(lyKey(), JSON.stringify(LY)); }catch(e){} }
 function lyChanged(now){
-  try{ localStorage.setItem(lyKey(), JSON.stringify(LY)); }catch(e){}
   clearTimeout(lyTimer); lyTimer=setTimeout(draw, now?0:350);
 }
 function lyTitle(L){
   const s=lyS().kinds[L.kind];
-  const what = L.var ? `: ${L.var}` : L.u ? `: ${L.u} / ${L.v}` : "";
+  const at = lyOther(L.file) ? L.file+":" : "";
+  const what = L.var ? `: ${at}${L.var}` : L.u ? `: ${at}${L.u} / ${L.v}` : "";
   const lvl = (s.needs.length && L.level!=="follow" && L.level!=null) ? ` @${L.level}` : "";
   return s.label+what+lvl;
 }
 function lyRender(){
-  const list=$("#lyList"); list.innerHTML="";
+  const list=$("#lyList"); list.innerHTML=""; dsMarks();
   // shown top-first, like a layers panel: the last layer drawn is the first row
   for(let i=LY.layers.length-1; i>=0; i--){
     const L=LY.layers[i], row=document.createElement("div");
@@ -4339,7 +5117,7 @@ function lyField(host, label, spec, value, set){
 function lyEditor(){
   const host=$("#lyEdit"); host.innerHTML="";
   const L=LY.layers[lySel]; if(!L) return;
-  const spec=lyS().kinds[L.kind], names=lySpatial();
+  const spec=lyS().kinds[L.kind], names=lySpatial(L.file);
   const head=document.createElement("div"); head.className="kv";
   head.innerHTML=`<span>editing</span><b></b>`;
     head.querySelector("b").textContent=spec.label;
@@ -4347,9 +5125,21 @@ function lyEditor(){
   const pick=(key)=>lyField(host, key,
     {type:"choice", choices:names, default:L[key]}, L[key],
                              v=>{ if(v){ L[key]=v; lyRender(); lyChanged(); } });
+  if(M.datasets && spec.needs.length)
+    lyField(host, "file", {type:"choice", choices:M.datasets, default:M.ident,
+                           help:"the open file this layer's field is read from"},
+            L.file && L.file!==M.ident ? L.file : null, v=>{
+      const id=v||M.ident;
+      if(id===M.ident) delete L.file; else L.file=id;
+      const have=lySpatial(L.file);
+      spec.needs.forEach(k=>{ if(!have.includes(L[k])) L[k]=have[0]; });
+      L.level="follow"; lyRender(); lyChanged();
+    });
   spec.needs.forEach(pick);
   if(spec.needs.length){
-    const row=M.variables.find(v=>v.name===(L.var||L.u)) || {levels:1, dim:""};
+    const row=lyOther(L.file)
+      ? {levels:M.dataset_info[L.file].levels[L.var||L.u]||1, dim:""}
+      : M.variables.find(v=>v.name===(L.var||L.u)) || {levels:1, dim:""};
     const choices=["follow"]; for(let k=0;k<row.levels;k++) choices.push(String(k));
     lyField(host, row.dim ? `level (${row.dim})` : "level",
             {type:"choice", choices, default:"follow",
@@ -4361,7 +5151,11 @@ function lyEditor(){
   const op=document.createElement("div"); op.className="f";
   op.innerHTML=`<span>opacity</span><input type="range" min="0" max="1" step="0.05">`;
   const range=op.querySelector("input"); range.value=L.opacity??1;
-  range.oninput=()=>{ L.opacity=Number(range.value); lyChanged(); };
+  range.oninput=()=>{
+    L.opacity=Number(range.value);
+    if(lyRestyle()){ try{ localStorage.setItem(lyKey(), JSON.stringify(LY)); }catch(e){} }
+    else lyChanged();
+  };
   host.append(op);
   Object.entries(spec.options).forEach(([k, o])=>lyField(host, k, o, L.options[k],
     v=>{ if(v===null) delete L.options[k]; else L.options[k]=v; lyChanged(); }));
@@ -4374,7 +5168,8 @@ function lyFigure(){
     v=>{ if(v===null) delete LY.figure[k]; else LY.figure[k]=v; lyChanged(); }));
 }
 $("#lyAdd").onclick=()=>{
-  LY.layers.push(lyNew($("#lyAddKind").value)); lySel=LY.layers.length-1;
+  LY.layers.push(lyNew($("#lyAddKind").value));
+  lySel=LY.layers.length-1;
   lyRender(); lyChanged(true);
 };
 $("#lyReset").onclick=()=>{ LY=lyDefault(); lySel=LY.layers.length-1; lyRender();
@@ -4498,7 +5293,7 @@ pzRender();
 // with progress while its job reads; the page polls, and a poll never
 // outlives the mode, variable or band it was for. The finished image comes
 // with the row of every step, so the time slider moves a marker locally.
-let hovWant=null, hovPoll=null, hovAxis=null;
+let hovWant=null, hovPoll=null, hovAxis=null, hovReading=false;   // reading: 202 seen
 function hovParams(){
   const v=id=>$(id).value;
   return {hlat0:v("#hlat0"), hlat1:v("#hlat1"), hlon0:v("#hlon0"), hlon1:v("#hlon1"),
@@ -4509,6 +5304,13 @@ function hovKey(){
   const h=hovParams();
   return JSON.stringify([cur&&cur.name, $("#level").value,
                          h.hlat0, h.hlat1, h.hlon0, h.hlon1, h.hs0, h.hs1]);
+}
+// the form's fields as a script's hovmoller(band=, lons=, steps=) writes them
+function hovState(){
+  const n=id=>parseFloat($(id).value);
+  return {band:[n("#hlat0"), n("#hlat1")], lons:[n("#hlon0"), n("#hlon1")],
+          steps:[n("#hs0"), n("#hs1")], of:M.steps, method:$("#hmethod").value,
+          time_down:$("#hydir").value==="down", computed:hovWant===hovKey()};
 }
 function hovFromView(){
   const b=boxOf(view);
@@ -4538,7 +5340,7 @@ function hovEstimate(){
 }
 function hovMode(on){
   $("#hovbox").style.display = on ? "" : "none";
-  if(!on){ clearTimeout(hovPoll); $("#hovmark").style.display="none"; return; }
+  if(!on){ clearTimeout(hovPoll); hovReading=false; $("#hovmark").style.display="none"; return; }
   if(!$("#hlat0").value) hovFromView();
   hovEstimate();
 }
@@ -4556,7 +5358,7 @@ function hovMark(){
   m.style.top=(ir.top-sr.top+hovAxis.y[i]*sy)+"px";
 }
 async function drawHov(){
-  clearTimeout(hovPoll);
+  clearTimeout(hovPoll); hovReading=false;
   if(hovWant!==hovKey()){
     $("#hovmark").style.display="none";
     say("set the band and steps, then press compute"); hovEstimate(); return;
@@ -4578,6 +5380,7 @@ async function drawHov(){
       clearTimeout(plotSayTimer);
       say(`Hovm\u00f6ller: reading ${done} / ${total} steps\u2026`);
       $("#hovhint").textContent=`reading ${done} / ${total} steps\u2026`;
+      hovReading=!ctrl.signal.aborted;
       if(!ctrl.signal.aborted)
         hovPoll=setTimeout(()=>{
           if(plotMode() && $("#kind").value==="hovmoller" && hovWant===key) draw(); }, 700);
@@ -4818,7 +5621,7 @@ function switchViewToMatch(entry){
   if(cur?.name!==entry.varName){
     const v=M.variables.find(x=>x.name===entry.varName);
     if(v){ cur=v;
-      [...$("#vars").children].forEach(d=>d.classList.toggle("on", d.textContent===entry.varName));
+      [...$("#vars").children].forEach(d=>d.classList.toggle("on", d.dataset.name===entry.varName));
     }
   }
   $("#level").value=entry.level; $("#llab").textContent=entry.level;
@@ -4905,16 +5708,20 @@ async function exportAs(kind, label){
   if(kind==="gif" && !gifAllowed()){
     $("#exphint").textContent="animation not built"; return;
   }
-  const btns=[...document.querySelectorAll("#expfig,#expnc,#expgif")];
+  const btns=[...document.querySelectorAll("#expfig,#expnc,#expgif,#exppy")];
   btns.forEach(b=>b.disabled=true);
   $("#exphint").textContent=`building ${label}\u2026`;
-  const b=kind==="figure" ? boxOf(view) : outset(boxOf(view));
+  const b=(kind==="figure" || kind==="python") ? boxOf(view) : outset(boxOf(view));
   const p=new URLSearchParams({var:cur.name, time:$("#time").value,
     level:$("#level").value, extent:b.join(","), cmap:$("#cmap").value,
     style:$("#figstyle").value, fps:$("#fps").value,
     nx:Math.round(M.nx*OUTSET), ny:Math.round(M.ny*OUTSET)});
   if($("#vmin").value) p.set("vmin",$("#vmin").value);
   if($("#vmax").value) p.set("vmax",$("#vmax").value);
+  if(kind==="netcdf"){                 // several variables, and every step: written in blocks
+    if(EXPV.size) p.set("vars", [...EXPV].join(","));
+    if($("#expall").checked) p.set("steps", "all");
+  }
   if(cur.kinds){                       // --generic: export what is on screen
     p.set("kind", $("#kind").value);
     if($("#kind").value==="layers") p.set("layers", JSON.stringify(LY));
@@ -4929,7 +5736,7 @@ async function exportAs(kind, label){
   // A map exported -- a figure or a GIF -- takes the range the screen shows
   // unless one was typed: a figure picking its own differed from the map it
   // was exported from, and a GIF must hold one range for every frame
-  if((kind==="gif" || kind==="figure") && !$("#vmin").value && !$("#vmax").value
+  if((kind==="gif" || kind==="figure" || kind==="python") && !$("#vmin").value && !$("#vmax").value
      && lastRange && !plotMode()){
     p.set("vmin",lastRange[0]); p.set("vmax",lastRange[1]);
   }
@@ -4943,7 +5750,7 @@ async function exportAs(kind, label){
     a.href=URL.createObjectURL(blob);
     a.download=name?name[1]:`ncvista.${kind}`;
     a.click(); setTimeout(()=>URL.revokeObjectURL(a.href), 10000);
-    $("#exphint").textContent=`${a.download} \u00b7 ${(blob.size/1048576).toFixed(1)} MB `+
+    $("#exphint").textContent=`${a.download} \u00b7 ${blob.size>1048576 ? (blob.size/1048576).toFixed(1)+" MB" : Math.max(1, Math.round(blob.size/1024))+" KB"} `+
                               `\u00b7 ${((performance.now()-t0)/1000).toFixed(1)}s`;
   }catch(e){ $("#exphint").textContent="export failed: "+plain(e); }
   finally{ btns.forEach(b=>b.disabled=false); }
@@ -4951,6 +5758,7 @@ async function exportAs(kind, label){
 $("#expfig").onclick = ()=>exportAs("figure","figure");
 $("#expnc").onclick  = ()=>exportAs("netcdf","netCDF");
 $("#expgif").onclick = ()=>{ stopPlayback(); exportAs("gif","animation"); };
+$("#exppy").onclick  = ()=>exportAs("python","Python file");
 
 $("#anim").onclick = async ()=>{
   const params=animParams();
@@ -5739,6 +6547,132 @@ async function dimsAfter(){
 // it is text, and is escaped wherever markup is built around it.
 const esc=s=>String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
                       .replace(/"/g,"&quot;").replace(/'/g,"&#39;");
+
+// ------------------------------------------------- the page as a session (api/ui)
+// What this page shows is reported to the server, and a client's commands are
+// taken from it, so a client can read what a person sees and change it without a
+// picture: see ncvista/uibridge.py. Nothing here changes what a person does.
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+let uiSent="", uiLastAt=0;
+function uiState(){
+  const legend=[];
+  if(LY && LY.layers && M.layer_schema){
+    for(let i=LY.layers.length-1; i>=0; i--){ const L=LY.layers[i];
+      legend.push({index:i, title:lyTitle(L), kind:L.kind, visible:L.visible!==false,
+                   opacity:L.opacity, selected:i===lySel}); }
+  }
+  const box=(P ? boxOf(view) : regionOf(view)).map(x=>+x.toFixed(4));
+  const level=cur ? {index:+$("#level").value, of:cur.levels, dim:cur.dim||"level",
+                     value:(cur.level_values||[])[+$("#level").value]} : null;
+  const stage=$("#stage"), size=stage ? {w:Math.max(300, stage.clientWidth-24),
+                                         h:Math.max(220, stage.clientHeight-24)} : null;
+  return {file:M.file, var:cur ? cur.name : null, size,
+    time:{index:+$("#time").value, label:M.labels[$("#time").value|0], steps:M.steps},
+    level, kind:$("#kind").value||"map", cmap:$("#cmap").value,
+    vmin:$("#vmin").value||null, vmax:$("#vmax").value||null, colour:COL,
+    projection:P ? {proj:P.proj, plon:P.plon, plat:P.plat} : "lonlat",
+    view:P ? {box} : {region:box}, grid:$("#grid").checked, playing:!!playingKey,
+    hov:$("#kind").value==="hovmoller" ? hovState() : null,
+    layers:LY||null, selected_layer:lySel, legend,
+    colorbar:lastBar||null, range:lastRange||null, data_range:lastData||null,
+    message:$("#msg").textContent,
+    script_hint:$("#scripthint").classList.contains("bad") ? $("#scripthint").textContent : "",
+    layers_hint:$("#lyhint").textContent, layers_failed:lyFailed,
+    busy:drawBusy>0 || hovReading};
+}
+async function uiReport(){
+  if(!M || !cur || document.hidden) return;
+  let st=uiState(), text=JSON.stringify(st);
+  if(text.length>30000){ st={...st, layers:null, colour:null}; text=JSON.stringify(st); }
+  if(text===uiSent && Date.now()-uiLastAt<15000) return;
+  uiSent=text; uiLastAt=Date.now();
+  try{ await fetch("api/ui/report?"+new URLSearchParams({state:text})); }catch(e){}
+}
+async function uiSettled(){
+  await sleep(500);               // past the debounces that start a redraw
+  const end=Date.now()+60000;
+  for(let quiet=0; quiet<2 && Date.now()<end; ){
+    if(drawBusy>0 || hovReading){ quiet=0; await sleep(100); } else { quiet++; await sleep(150); }
+  }
+}
+function uiPanel(name){
+  const at={layers:"#lyList", figure:"#lyFig", script:"#scriptsec", colour:"#colourForm",
+            open:"#opensec"}[name];
+  if(!at) throw new Error(`panel: ${name} is not one of layers, figure, script, colour, open`);
+  const d=at.startsWith("#ly") && at!=="#lyFig" || at==="#colourForm" ? $(at).closest("details") : $(at);
+  if(d && d.tagName==="DETAILS") d.open=true;
+}
+async function uiAct(a){
+  for(const [k,v] of Object.entries(a)){
+    if(k==="select_layer"){
+      if(!LY || !Number.isInteger(v) || v<0 || v>=LY.layers.length)
+        throw new Error(`select_layer: a layer index from 0 to ${LY ? LY.layers.length-1 : 0}`);
+      lySel=v; lyRender();
+    }else if(k==="grid"){ $("#grid").checked=!!v; $("#grid").onchange();
+    }else if(k==="reset_view"){ $("#home").onclick();
+    }else if(k==="play"){ if(!!v!==!!playingKey) await $("#anim").onclick();
+    }else if(k==="kind"){
+      if(![...$("#kind").options].some(o=>o.value===v))
+        throw new Error(`kind: one of ${[...$("#kind").options].map(o=>o.value).join(", ")}`);
+      $("#kind").value=v; $("#kind").onchange();
+    }else if(k==="panel"){ uiPanel(v);
+    }else if(k==="time" || k==="level"){
+      const el=$(k==="time" ? "#time" : "#level");
+      let i=typeof v==="number" ? v : (k==="time" ? M.labels.indexOf(String(v)) : parseInt(v,10));
+      if(i<0) i+=+el.max+1;
+      if(!Number.isInteger(i) || i<0 || i>+el.max)
+        throw new Error(`${k}: 0 to ${el.max}${k==="time" ? ", -1 for the last, or a label" : ""}`);
+      el.value=i; el.oninput({target:el});
+    }
+  }
+}
+async function uiRun(c){
+  let ok=true, error="", note="";
+  const was=$("#kind").value;
+  const what=c.script!=null ? "script" : c.layers ? "layers" : "action";
+  lyFailed=false;
+  try{
+    if(c.script!=null){
+      ok=await scriptRun(c.script);
+      if(!ok) error=$("#scripthint").textContent;
+    }else if(c.layers){
+      if(!cur || !cur.kinds || !cur.kinds.includes("layers"))
+        throw new Error(`${cur ? cur.name : "this file"} has no layers plot`);
+      if($("#kind").value!=="layers"){
+        $("#kind").value="layers"; $("#kind").onchange();
+        note="the page was in "+(was||"map")+" mode and is now in layers mode";
+      }
+      LY=lyFill(c.layers); lySel=Math.max(0, LY.layers.length-1); lyRender(); lyChanged(true);
+    }else if(c.action){ await uiAct(c.action); }
+    await uiSettled();
+    if(ok && lyFailed) error=$("#lyhint").textContent;
+  }catch(e){
+    // any exception of the page, said as what was being applied, not a raw message
+    error=e instanceof Error && e.name==="Error" ? String(e.message)
+      : `the page could not apply the ${what} command (${e && e.name||"error"}: `
+        + `${e && e.message||e}); read /api/ui and try again`;
+  }
+  if(error) ok=false;
+  const result={ok, state:uiState()};
+  if(error) result.error=error;
+  if(note) result.note=note;
+  try{ await fetch("api/ui/done?"+new URLSearchParams({id:c.id, result:JSON.stringify(result)})); }
+  catch(e){}
+}
+async function uiLoop(){
+  for(let down=0;;){
+    if(document.hidden || !M || !cur){ await sleep(1500); continue; }
+    try{
+      const r=await fetch("api/ui/next?wait=20");
+      if(!r.ok) throw new Error("no");
+      down=0;
+      const c=await r.json();
+      if(c && c.id) await uiRun(c);
+    }catch(e){ down=Math.min(down+1, 6); await sleep(2000*down); }
+  }
+}
+setInterval(uiReport, 1000);
+uiLoop();
 
 foldBoot();
 boot();

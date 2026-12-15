@@ -48,6 +48,8 @@ field on screen.
 The map under and over them is drawn the same way -- `coastlines()`,
 `borders()`, `states()`, `land()`, `ocean()`, `lakes()`, `rivers()`,
 `gridlines()` -- and
+`text("{local_time} local time", x=0.5, y=0.9)` writes words on the map, with
+{local_time} {time} {date} {utc} {lon} {lat} filled in from the step and the view; and
 `figure()` sets the title, the projection and where the colour bars go.
 Coastlines and gridlines are there unless a script draws its own.
 
@@ -327,6 +329,10 @@ _PICK_LINE = re.compile(r"^[ \t]*var[ \t]*=(?![^\n]*\.(?:mean|max|min)\()"
 #: reduced over time is read there too, where the level is taken out of the chain
 _LEVEL_LINE = re.compile(r"^[ \t]*var[ \t]*=[^\n]*\.i?sel\([^)\n]*\blevel[ \t]*=",
                          re.M | re.I)
+#: `t2m[d=2]`, `t2m[d=b]`: the field t2m of the open file numbered 2, or with id b
+_DATASET_PICK = re.compile(r"\b([A-Za-z_]\w*)\[\s*d\s*=\s*(\w+)\s*\]")
+#: what that is until the open files are known
+_NUMBERED = re.compile(r"__d(\d+)$")
 #: What draws one field, and the plot kind it is.
 _FIELD = {"shade": "map", "contourf": "contourf", "contour": "contour",
           "pcolormesh": "pcolormesh", "imshow": "imshow", "hist": "hist",
@@ -339,7 +345,7 @@ _AS_LAYER = {"shade": "pcolormesh", "contourf": "contourf", "contour": "contour"
              "pcolormesh": "pcolormesh", "imshow": "imshow", "gridvalues": "gridvalues"}
 #: The map itself, as layers: each is a call with options and no field.
 _FEATURE = ("coastlines", "borders", "states", "land", "ocean", "lakes", "rivers",
-            "gridlines")
+            "gridlines", "text")
 _DRAW = (*_FIELD, *_VECTOR, *_FEATURE, "gridvalues", "figure")
 _AT_POINT = ("series", "profile")
 #: A question about a field, as xarray asks it, and what it finds.
@@ -427,6 +433,25 @@ def _number_of(node):
     if isinstance(node, ast.Constant) and type(node.value) in (int, float):
         return node.value
     return None
+
+
+#: What a Hovmoeller takes besides a field: the latitude band it averages over, the
+#: longitudes it spans and the steps it reads (the page's own Hovmoeller form).
+_HOV_KEYS = ("band", "lons", "steps")
+
+
+def _pair(call, kw, integers: bool = False) -> list:
+    """`(a, b)` or `[a, b]` of numbers (whole numbers for steps), as a list."""
+    node = kw.value
+    items = node.elts if isinstance(node, (ast.Tuple, ast.List)) else None
+    numbers = [_number_of(x) for x in items] if items is not None else []
+    example = {"band": "band=(-15, 15)", "lons": "lons=(120, 180)",
+               "steps": "steps=(0, 100)"}[kw.arg]
+    if items is None or len(items) != 2 or None in numbers:
+        _fail(call, f"{kw.arg} takes two numbers, as in hovmoller(t2m, {example})")
+    if integers and any(int(x) != x for x in numbers):
+        _fail(call, f"steps takes two step numbers (0 first, -1 last): {example}")
+    return [int(x) for x in numbers] if integers else [float(x) for x in numbers]
 
 
 def _setting_text(key: str, node) -> str | None:
@@ -689,15 +714,39 @@ def _option_of(kind: str, name: str, node):
     return value                # levels=[28] is a line at 28; levels=28 is a count
 
 
+def _attributes(call, options: dict) -> dict:
+    """What a layer is rather than how it is drawn -- opacity (or alpha), visible,
+    level -- taken out of its options, as the layer panel keeps them."""
+    out = {}
+    for key in ("opacity", "alpha"):
+        if key in options:
+            value = options.pop(key)
+            try:
+                out["opacity"] = min(1.0, max(0.0, float(value)))
+            except (TypeError, ValueError):
+                _fail(call, f"{key} is a number from 0 (clear) to 1 (solid), not {value!r}")
+    if "visible" in options:
+        value = options.pop("visible")
+        out["visible"] = value if isinstance(value, bool) else \
+            str(value).strip().lower() not in ("false", "0", "no", "off", "hidden")
+    return out
+
+
 def _stack(draws: list, fields: _Fields) -> tuple[dict, dict]:
     """Several draw calls as a figure of layers: (the stack, {var, time})."""
     layers, times, first, figure = [], {}, None, {}
     for verb, call in draws:
         if verb == "figure" or verb in _FEATURE:
-            if call.args:
+            words = None
+            if verb == "text" and len(call.args) == 1:        # text("10:00 local time")
+                words = _option_of(verb, "text", call.args[0])
+            elif call.args:
                 _fail(call, f"{verb}() takes options by name: {verb}(color=\"gray\")")
             options = {kw.arg: _option_of(verb, kw.arg, kw.value)
                        for kw in call.keywords}
+            if words is not None:
+                options["text"] = words
+            attrs = {} if verb == "figure" else _attributes(call, options)
             if verb == "figure":
                 try:                      # said here, not as "names no field"
                     _layers._clean_options(options, _layers.FIGURE_OPTIONS, "figure: ")
@@ -706,7 +755,7 @@ def _stack(draws: list, fields: _Fields) -> tuple[dict, dict]:
                 figure.update(options)
             else:
                 layers.append({"kind": verb, "visible": True, "opacity": 1,
-                               "level": "follow", "options": options})
+                               "level": "follow", "options": options, **attrs})
             continue
         vector = verb in _VECTOR
         if not vector and verb not in _AS_LAYER:
@@ -720,10 +769,26 @@ def _stack(draws: list, fields: _Fields) -> tuple[dict, dict]:
         levels = []
         for need, arg in zip(("u", "v") if vector else ("var",), call.args, strict=True):
             name, picked = fields.read(arg)
+            dotted = re.fullmatch(r"([A-Za-z_]\w*)\.([A-Za-z_]\w*)", name)
+            if dotted:                           # b.t2m: the field t2m of the file b
+                if layer.get("file", dotted[1]) != dotted[1]:
+                    _fail(call, f"{verb}() draws fields of one file: "
+                                f"{layer['file']} and {dotted[1]} are two")
+                layer["file"], name = dotted[1], dotted[2]
+            elif re.search(r"(?<![\w.])[A-Za-z_]\w*\.(?!(?:mean|max|min|sum|std|median"
+                           r"|sel|isel)\b)[A-Za-z_]", name):
+                _fail(call, f"{name}: a field of another file is drawn on its own "
+                            f"(data2.t2m), not inside an expression")
+            if re.search(r"\.\s*(mean|max|min|sum|std|median)\s*\(", name):
+                _fail(call, f"{verb}() draws one time step: an average or extreme over "
+                            f"time ({name}) is drawn by itself, as `var = {name}`, "
+                            f"or saved as a named variable first (the derive box, "
+                            f"/api/vars/save) and then used as a layer")
             layer[need] = name
             # the page's own variable is a field of the file: the first named
             words = [w for w in re.findall(r"[A-Za-z_]\w*", name) if w not in _FUNCS]
-            first = first or (words[0] if words else None)
+            if not dotted:
+                first = first or (words[0] if words else None)
             if "time" in picked:
                 times[picked["time"]] = call
             levels.append(picked.get("level"))
@@ -733,6 +798,9 @@ def _stack(draws: list, fields: _Fields) -> tuple[dict, dict]:
             layer["level"] = levels[0]
         for kw in call.keywords:
             layer["options"][kw.arg] = _option_of(layer["kind"], kw.arg, kw.value)
+        layer.update(_attributes(call, layer["options"]))
+        if "level" in layer["options"]:        # level=2: that level, whatever the view's
+            layer["level"] = int(layer["options"].pop("level"))
         layers.append(layer)
     if len(times) > 1:
         _fail(list(times.values())[-1], "a figure is of one time step; "
@@ -757,6 +825,7 @@ class _XarrayNames(ast.NodeTransformer):
     never on the raw string."""
 
     _METHODS = {"sel", "isel", "mean", "max", "min", "sum", "std", "median", "plot"}
+    _RESERVED = {"ds", "np", "numpy", "metpy", "mpcalc", "math", "xr", "xarray"}
 
     def visit_Subscript(self, node):
         self.generic_visit(node)
@@ -772,6 +841,13 @@ class _XarrayNames(ast.NodeTransformer):
         if isinstance(value, ast.Name) and value.id == "ds" \
                 and node.attr not in self._METHODS:
             return ast.copy_location(ast.Name(node.attr, ast.Load()), node)
+        if isinstance(value, ast.Name) and value.id not in self._RESERVED \
+                and node.attr not in self._METHODS and node.attr not in _FUNCS \
+                and value.id not in _FUNCS:
+            # `b.t2m`: the field t2m of the open file b, kept as one dotted name
+            # for _stack to split into a layer's file and variable
+            return ast.copy_location(
+                ast.Name(f"{value.id}.{node.attr}", ast.Load()), node)
         if isinstance(value, ast.Name) and value.id in ("np", "numpy") \
                 and node.attr in _FUNCS:
             return ast.copy_location(ast.Name(node.attr, ast.Load()), node)
@@ -848,6 +924,10 @@ def _parse_python(text: str, shown: str | None = None) -> dict:
     """The Python form: definitions, settings, view() and what draws."""
     # the script has no blocks, so how far a line is indented means nothing
     text, plain = _split(text)
+    # t2m[d=2] and t2m[d=b] are Ferret's spellings of b.t2m: a field of the open file
+    # with that number (kept as __d2 until the page's files are known) or id
+    text = _DATASET_PICK.sub(
+        lambda m: (f"__d{m[2]}" if m[2].isdigit() else m[2]) + "." + m[1], text)
     # view(region=) -- a setting left empty, as a plain line clears one
     text = _EMPTY_VIEW.sub(r"\1None", text)
     try:
@@ -1036,16 +1116,27 @@ def _parse_python(text: str, shown: str | None = None) -> dict:
         field(call.args[0], line)
         put("kind", call, line, _FIELD[verb])
         point = {}
+        hov: dict = {}
         for kw in call.keywords:
             if verb in _AT_POINT and kw.arg in ("lon", "lat"):
                 point[kw.arg] = _number_of(kw.value)
                 if point[kw.arg] is None:
                     _fail(call, f"{kw.arg} takes a number")
                 continue
+            if verb == "hovmoller" and kw.arg in _HOV_KEYS:
+                hov[kw.arg] = _pair(call, kw, integers=kw.arg == "steps")
+                continue
             if kw.arg not in ("cmap", "vmin", "vmax") and kw.arg not in _colour.OPTIONS:
-                choices = ["cmap", "vmin", "vmax", *_colour.OPTIONS]
-                _fail(call, f"{verb}() has no {kw.arg}{_near(kw.arg or '', choices)}")
+                choices = ["cmap", "vmin", "vmax", *_colour.OPTIONS,
+                           *(_HOV_KEYS if verb == "hovmoller" else ())]
+                _fail(call, f"{verb}() has no {kw.arg}{_near(kw.arg or '', choices)}"
+                            + ("" if verb != "hovmoller" else
+                               "; hovmoller(t2m, band=(-15, 15), lons=(120, 180), "
+                               "steps=(0, 100)) sets the band, longitudes and steps"))
             put(kw.arg, kw.value, line)
+        if hov:
+            out["hov"] = hov
+            where["hov"] = line
         if point:
             if len(point) != 2:
                 _fail(call, f"{verb}() takes both lon and lat")
@@ -1377,6 +1468,83 @@ def _in_axis(want: float, lev: dict, var: dict):
     return None
 
 
+def _lookup(meta: dict):
+    """What `layers.clean` asks of another open file, from the page's own facts."""
+    info = meta.get("dataset_info")
+    if not info:
+        return None
+
+    def lookup(ident: str):
+        if ident not in info:
+            raise ValueError(f"no open file {ident!r}; open ids: {sorted(info)}")
+        row = info[ident]
+        return row["spatial"], row["levels"], None
+    return lookup
+
+
+def _file_of(ref: str, meta: dict):
+    """The open file a script names -- by id, or `__dN` for number N -- as its id,
+    or None when it is the file on the page. Raises ScriptError listing what is
+    open (number, id, file)."""
+    info = meta.get("dataset_info") or {}
+    ident = meta.get("ident") or ""
+    number = _NUMBERED.match(ref)
+    if number:
+        found = [i for i, row in info.items() if row.get("num") == int(number[1])]
+        if not found and not info and meta.get("dataset_num") == int(number[1]):
+            return None
+        ref_id = found[0] if found else None
+    else:
+        ref_id = ref if ref in info else None
+    if ref_id is None:
+        rows = meta.get("dataset_rows") or []
+        known = ", ".join(f"{r['num']} {r['id']} ({r['file']})" for r in rows)
+        what = f"number {number[1]}" if number else repr(ref)
+        raise ScriptError(f"no open file {what}: a file is named by its number or id "
+                          f"(data2.t2m, t2m[d=2]); open ids: "
+                          f"{known or '(only one file is open)'}")
+    return None if ref_id == ident else ref_id
+
+
+def _own_field(out: dict, meta: dict) -> None:
+    """A plot of its own draws the file on the page: `a.t2m`, with a the page's file,
+    is t2m. Another file's field is drawn as a layer."""
+    var = out.get("var")
+    dotted = re.fullmatch(r"([A-Za-z_]\w*)\.([A-Za-z_]\w*)", var) \
+        if isinstance(var, str) else None
+    if not dotted:
+        return
+    if _file_of(dotted[1], meta) is not None:
+        raise ScriptError(
+            f"{var}: a plot of its own (hovmoller, hist, series, ...) draws the file "
+            f"on the page; draw {var} as a layer, contourf({var}), or open it as the "
+            f"page's file (open without add)")
+    out["var"] = dotted[2]
+
+
+def _hov_check(hov: dict, steps) -> dict:
+    """A Hovmoeller's band, longitudes and steps checked, steps counted from 0."""
+    out = {k: list(v) for k, v in hov.items()}
+    if "band" in out:
+        lo, hi = out["band"]
+        if not (-90 <= lo < hi <= 90):
+            raise ScriptError(f"band: {lo:g}..{hi:g} is not a latitude band; give south "
+                              f"then north between -90 and 90: band=(-15, 15)")
+    if "lons" in out:
+        lo, hi = out["lons"]
+        if not lo < hi:
+            raise ScriptError(f"lons: {lo:g}..{hi:g} runs west to east, west first: "
+                              f"lons=(120, 180)")
+    if "steps" in out and steps:
+        a, b = (x + steps if x < 0 else x for x in out["steps"])
+        if not (0 <= a <= b < steps):
+            raise ScriptError(f"steps: {out['steps'][0]}..{out['steps'][1]} is not a "
+                              f"range of this file's steps 0..{steps - 1}; "
+                              f"steps=(0, {steps - 1}) is all of them")
+        out["steps"] = [a, b]
+    return out
+
+
 def resolve(state: dict, meta: dict, shown: str | None = None) -> dict:
     """`state` checked against one open file, as the page applies it.
     `shown` is the field on screen, whose levels a level by its value means
@@ -1389,6 +1557,9 @@ def resolve(state: dict, meta: dict, shown: str | None = None) -> dict:
     out = dict(state)
     out.pop("notes", None)
     notes: list[str] = []
+    if out.get("kind") not in ("layers",) and not out.get("layers"):
+        _own_field(out, meta)
+    state = {**state, **({"var": out["var"]} if "var" in out else {})}
     variables = {v["name"]: v for v in meta.get("variables", [])}
     levels = None
     if state.get("var") is not None:
@@ -1501,6 +1672,10 @@ def resolve(state: dict, meta: dict, shown: str | None = None) -> dict:
             for key in ("plon", "plat", "box"):
                 out.pop(key, None)
             proj = LONLAT
+        if kind != "hovmoller" and out.get("hov") is not None:
+            raise ScriptError("band, lons and steps belong to hovmoller(...)")
+        if kind == "hovmoller" and out.get("hov") is not None:
+            out["hov"] = _hov_check(out["hov"], meta.get("steps"))
         if kind != "map" and proj not in (None, LONLAT):
             raise ScriptError(f"kind: a {kind} plot is drawn on the {LONLAT} map; "
                               f"leave proj out or set proj = {LONLAT}")
@@ -1522,13 +1697,25 @@ def resolve(state: dict, meta: dict, shown: str | None = None) -> dict:
             raise ScriptError("layers: a figure draws a field, and this one names "
                               "none; say which lies underneath with a line: var = ...")
         for layer in stack["layers"]:
+            if layer.get("file"):
+                try:
+                    layer["file"] = _file_of(layer["file"], meta)
+                except ScriptError as exc:
+                    raise ScriptError(f"{layer.get('var') or layer.get('u')}: "
+                                      f"{exc}") from None
+                if layer["file"] is None:
+                    del layer["file"]
+            if layer.get("file") and isinstance(layer.get("level"), dict):
+                raise ScriptError("a level by value is read in the file on the page; "
+                                  "give an index for a layer of another file")
             if isinstance(layer.get("level"), dict):
                 layer["level"] = _level_index(
                     layer["level"], layer.get("var") or layer.get("u"), variables,
                     notes=notes)
         try:
             _layers.clean(stack, spatial, counts,
-                          derived if meta.get("layer_expressions") else None)
+                          derived if meta.get("layer_expressions") else None,
+                          _lookup(meta))
         except ValueError as exc:
             raise ScriptError(f"layers: {exc}") from None
     if state.get("cmap") is not None and state["cmap"] not in meta.get("cmaps", []):
